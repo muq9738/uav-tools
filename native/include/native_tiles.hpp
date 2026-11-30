@@ -59,6 +59,7 @@ class SpatialReference {
 public:
     SpatialReference(const std::string& srs, const osg::Vec3d& origin);
     ~SpatialReference();
+    SpatialReference clone() const;
     bool projected() const;
     bool localOnly() const;
     const osg::Matrixd& placement() const;

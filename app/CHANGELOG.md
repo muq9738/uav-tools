@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.6.16
+
+- Parallelized OSGB-to-3D-Tiles conversion across all reachable `PagedLOD` tiles with a bounded worker pool instead of limiting concurrency to top-level root entrypoints, eliminating single-threaded bottlenecks on single-index (`Block.osgb`) and few-block surveys while preserving deterministic output and memory-budget gating.
+- Restored full configured thread concurrency for overview reconstruction (`--rebuild-top`) and parallelized startup checkpoint input scanning, pre-publish GLB output validation, and checkpoint asset verification.
+- Increased default orthophoto memory budget to 512 MiB when `--memory-budget 0` is set, and parallelized leaf mesh scanning and uncached strip decoding with thread-local PROJ contexts to avoid repeated single-threaded OSGB decoding while keeping pixel-identical GeoTIFF output.
+
 ## 0.6.15
 
 - Orthophoto GeoTIFFs now use horizontal differencing with lossless Deflate compression. On a 1,006-file survey, the TIFF shrank from 152.35 MiB to 95.77 MiB with identical RGBA pixels, 5 cm grid, and georeferencing. Savings vary with image content.

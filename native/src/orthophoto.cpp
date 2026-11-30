@@ -13,6 +13,7 @@
 #include <set>
 #include <atomic>
 #include <future>
+#include <mutex>
 #include <cstring>
 #include <osg/Texture2D>
 
@@ -22,12 +23,36 @@ constexpr double resolution = 0.05;
 using Positions = std::vector<osg::Vec3d>;
 
 using Projection=std::unique_ptr<PJ,decltype(&proj_destroy)>;
-Projection fromEcef(const char* target) {
-    Projection raw(proj_create_crs_to_crs(nullptr,"EPSG:4978",target,nullptr),proj_destroy);
-    Projection normalized(raw ? proj_normalize_for_visualization(nullptr,raw.get()) : nullptr,proj_destroy);
-    if (!normalized) throw std::runtime_error("Cannot create orthophoto coordinate operation");
-    return normalized;
-}
+struct LocalProjection {
+    PJ_CONTEXT* context=nullptr;
+    PJ* op=nullptr;
+    LocalProjection()=default;
+    explicit LocalProjection(const char* target) {
+        context=proj_context_create();
+        if (!context) throw std::runtime_error("Cannot create orthophoto PROJ context");
+        proj_context_set_enable_network(context,0);
+#ifdef NATIVE_PROJ_DATA
+        const char* paths[]={NATIVE_PROJ_DATA};proj_context_set_search_paths(context,1,paths);
+#endif
+        Projection raw(proj_create_crs_to_crs(context,"EPSG:4978",target,nullptr),proj_destroy);
+        op=raw ? proj_normalize_for_visualization(context,raw.get()) : nullptr;
+        if (!op) {proj_context_destroy(context);context=nullptr;throw std::runtime_error("Cannot create orthophoto coordinate operation");}
+    }
+    LocalProjection(const LocalProjection&)=delete;
+    LocalProjection& operator=(const LocalProjection&)=delete;
+    LocalProjection(LocalProjection&& other) noexcept : context(other.context),op(other.op) {other.context=nullptr;other.op=nullptr;}
+    LocalProjection& operator=(LocalProjection&& other) noexcept {
+        if (this!=&other) {
+            if (op) proj_destroy(op);
+            if (context) proj_context_destroy(context);
+            context=other.context;op=other.op;other.context=nullptr;other.op=nullptr;
+        }
+        return *this;
+    }
+    ~LocalProjection() {if (op) proj_destroy(op);if (context) proj_context_destroy(context);}
+    PJ* get() const {return op;}
+};
+LocalProjection fromEcef(const char* target) { return LocalProjection(target); }
 
 osg::Vec3d project(PJ* operation,const osg::Vec3d& ecef) {
     auto point=proj_trans(operation,PJ_FWD,proj_coord(ecef.x(),ecef.y(),ecef.z(),0));
@@ -282,14 +307,11 @@ void render(Strip& strip,const std::vector<const RasterMesh*>& meshes,const Opti
 Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBoxd& bounds,
                      const SpatialReference& spatial,const Options& options,const OrthoMeshReader& read) {
     const int epsg=gridEpsg(spatial,bounds.center());
-    Projection projection(nullptr,proj_destroy);
-    if (epsg) projection=fromEcef(("EPSG:"+std::to_string(epsg)).c_str());
+    const std::string targetEpsg=epsg ? ("EPSG:"+std::to_string(epsg)) : std::string();
     osg::BoundingBoxd extent;
     std::map<std::string,const Json*> ledger;
     for (const auto& row:records) for (const auto& content:row.at("content")) ledger.emplace(content.at("uri").get<std::string>(),&row);
-    std::vector<Source> sources;
-    const auto budget=options.memoryBudgetBytes ? std::min<std::uint64_t>(64ULL<<20,options.memoryBudgetBytes/4) : 64ULL<<20;
-    auto cacheLeft=budget/2;
+    std::vector<std::pair<std::string,const Json*>> leafItems;
     std::set<std::string> seen;
     auto visit=[&](auto&& self,const Json& tile)->void {
         if (tile.contains("children") && !tile.at("children").empty()) {
@@ -297,37 +319,80 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
         } else if (tile.contains("content")) {
             auto uri=tile.at("content").at("uri").get<std::string>();
             if (!seen.insert(uri).second) return;
-            Source source{uri,ledger.at(uri),{},{}};
-            if (options.checkCancelled) options.checkCancelled();
-            auto meshes=read(*source.record,uri);
-            auto remaining=cacheLeft;
-            const bool fits=std::all_of(meshes.begin(),meshes.end(),[&](const GeometryInput& mesh) {
-                auto charge=cacheCharge(mesh);
-                if (charge>remaining) return false;
-                remaining-=charge; return true;
-            });
-            if (fits) { cacheLeft=remaining; source.cached.reserve(meshes.size()); }
-            for (const auto& mesh:meshes) {
-                if (fits) {
-                    source.cached.push_back(prepare(mesh,spatial,projection.get(),true));
-                    for (const auto& p:source.cached.back().positions) source.bounds.expandBy(p);
-                } else {
-                    auto array=mesh.geometry->getVertexArray();
-                    for (unsigned i=0;i<array->getNumElements();++i)
-                        source.bounds.expandBy(rasterVertex(mesh,*array,i,spatial,projection.get()));
-                }
-            }
-            extent.expandBy(source.bounds);
-            sources.push_back(std::move(source));
+            const Json* record=ledger.at(uri);
+            leafItems.emplace_back(std::move(uri),record);
         }
     };
     visit(visit,root);
+    // 默认无显式内存预算时使用 512 MiB（384 MiB 网格缓存 + >=128 MiB 条带缓冲），
+    // 显著减少大场景正射条带数与重复 OSGB 解码；有显式预算时仍受 budget/4 约束。
+    const auto budget=options.memoryBudgetBytes
+        ? std::min<std::uint64_t>(512ULL<<20,options.memoryBudgetBytes/4)
+        : (512ULL<<20);
+    const auto initialCacheBudget=options.memoryBudgetBytes ? (budget/2) : (budget*3/4);
+    auto cacheLeft=initialCacheBudget;
+    std::vector<Source> sources(leafItems.size());
+    const std::size_t scanWorkers=std::min<std::size_t>(std::max(1U,options.threads),std::max<std::size_t>(1,leafItems.size()));
+    std::mutex cacheMutex;
+    std::atomic<std::size_t> nextLeaf{0};
+    std::atomic<bool> stopScan{false};
+    std::exception_ptr scanError;
+    std::mutex errorMutex;
+    auto scanWorker=[&] {
+        try {
+            auto localSpatial=spatial.clone();
+            LocalProjection localProj;
+            if (!targetEpsg.empty()) localProj=fromEcef(targetEpsg.c_str());
+            for (;;) {
+                if (stopScan.load(std::memory_order_relaxed)) return;
+                auto i=nextLeaf.fetch_add(1,std::memory_order_relaxed);
+                if (i>=leafItems.size()) return;
+                if (options.checkCancelled) options.checkCancelled();
+                const auto& [uri,record]=leafItems[i];
+                Source source{uri,record,{},{}};
+                auto meshes=read(*record,uri);
+                std::uint64_t totalCharge=0;
+                for (const auto& mesh:meshes) totalCharge+=cacheCharge(mesh);
+                bool fits=false;
+                {
+                    std::lock_guard<std::mutex> lock(cacheMutex);
+                    if (totalCharge<=cacheLeft) { cacheLeft-=totalCharge; fits=true; }
+                }
+                if (fits) source.cached.reserve(meshes.size());
+                for (const auto& mesh:meshes) {
+                    if (fits) {
+                        source.cached.push_back(prepare(mesh,localSpatial,localProj.get(),true));
+                        for (const auto& p:source.cached.back().positions) source.bounds.expandBy(p);
+                    } else {
+                        auto array=mesh.geometry->getVertexArray();
+                        for (unsigned v=0;v<array->getNumElements();++v)
+                            source.bounds.expandBy(rasterVertex(mesh,*array,v,localSpatial,localProj.get()));
+                    }
+                }
+                sources[i]=std::move(source);
+            }
+        } catch (...) {
+            stopScan.store(true,std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(errorMutex);
+            if (!scanError) scanError=std::current_exception();
+        }
+    };
+    if (scanWorkers<=1) scanWorker();
+    else {
+        std::vector<std::future<void>> jobs;jobs.reserve(scanWorkers);
+        for (std::size_t w=0;w<scanWorkers;++w) jobs.push_back(std::async(std::launch::async,scanWorker));
+        for (auto& job:jobs) job.get();
+    }
+    if (scanError) std::rethrow_exception(scanError);
+    for (const auto& source:sources) extent.expandBy(source.bounds);
     if (!extent.valid()) throw std::runtime_error("No vertices in the orthophoto extent");
     const int width=dimension(extent.xMax()-extent.xMin()),height=dimension(extent.yMax()-extent.yMin());
     for (auto& source:sources) for (auto& mesh:source.cached) toPixels(mesh,extent);
-    const auto stripBudget=budget-(budget/2-cacheLeft);
+    const auto stripBudget=std::max<std::uint64_t>(budget-(initialCacheBudget-cacheLeft),1ULL<<20);
     const int band=static_cast<int>(std::clamp<std::uint64_t>(stripBudget/(sizeof(double)+4)/width,1,1024));
     fs::create_directories((options.output/orthoTiffPath).parent_path());
+    const std::size_t decodeWorkers=std::max<std::size_t>(1,options.threads);
+    const std::size_t uncachedBatchLimit=std::clamp<std::size_t>(decodeWorkers,1,16);
     writeOrthophotoTiff(options.output/orthoTiffPath,width,height,extent.xMin(),extent.yMax(),resolution,epsg,[&](const auto& writeRow) {
         for (int first=0;first<height;) {
             if (options.checkCancelled) options.checkCancelled();
@@ -337,21 +402,74 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
             strip.rgba.resize(samples*4); strip.depth.assign(samples,-std::numeric_limits<double>::infinity());
             if (options.event) options.event({{"type","progress"},{"stage","orthophoto"},{"done",first},{"total",height},{"unit","rows"}});
             std::vector<const RasterMesh*> batch;
+            std::vector<const Source*> pendingUncached;
+            auto flushUncached=[&] {
+                if (pendingUncached.empty()) return;
+                render(strip,batch,options);
+                batch.clear();
+                std::vector<std::vector<RasterMesh>> decoded(pendingUncached.size());
+                if (pendingUncached.size()==1 || decodeWorkers<=1) {
+                    auto localSpatial=spatial.clone();
+                    LocalProjection localProj;
+                    if (!targetEpsg.empty()) localProj=fromEcef(targetEpsg.c_str());
+                    for (std::size_t k=0;k<pendingUncached.size();++k) {
+                        if (options.checkCancelled) options.checkCancelled();
+                        for (const auto& input:read(*pendingUncached[k]->record,pendingUncached[k]->uri)) {
+                            auto mesh=prepare(input,localSpatial,localProj.get(),true);
+                            toPixels(mesh,extent);
+                            decoded[k].push_back(std::move(mesh));
+                        }
+                    }
+                } else {
+                    std::atomic<std::size_t> nextIdx{0};
+                    std::atomic<bool> stopDecode{false};
+                    std::exception_ptr decodeError;
+                    std::mutex decodeErrMutex;
+                    const std::size_t wCount=std::min(decodeWorkers,pendingUncached.size());
+                    auto decodeWorker=[&] {
+                        try {
+                            auto localSpatial=spatial.clone();
+                            LocalProjection localProj;
+                            if (!targetEpsg.empty()) localProj=fromEcef(targetEpsg.c_str());
+                            for (;;) {
+                                if (stopDecode.load(std::memory_order_relaxed)) return;
+                                auto k=nextIdx.fetch_add(1,std::memory_order_relaxed);
+                                if (k>=pendingUncached.size()) return;
+                                if (options.checkCancelled) options.checkCancelled();
+                                for (const auto& input:read(*pendingUncached[k]->record,pendingUncached[k]->uri)) {
+                                    auto mesh=prepare(input,localSpatial,localProj.get(),true);
+                                    toPixels(mesh,extent);
+                                    decoded[k].push_back(std::move(mesh));
+                                }
+                            }
+                        } catch (...) {
+                            stopDecode.store(true,std::memory_order_relaxed);
+                            std::lock_guard<std::mutex> lock(decodeErrMutex);
+                            if (!decodeError) decodeError=std::current_exception();
+                        }
+                    };
+                    std::vector<std::future<void>> jobs;jobs.reserve(wCount);
+                    for (std::size_t w=0;w<wCount;++w) jobs.push_back(std::async(std::launch::async,decodeWorker));
+                    for (auto& job:jobs) job.get();
+                    if (decodeError) std::rethrow_exception(decodeError);
+                }
+                std::vector<const RasterMesh*> ptrs;
+                for (const auto& list:decoded) for (const auto& mesh:list) ptrs.push_back(&mesh);
+                render(strip,ptrs,options);
+                pendingUncached.clear();
+            };
             for (const auto& source:sources) {
                 if (source.bounds.yMax()<extent.yMax()-(first+rows)*resolution || source.bounds.yMin()>extent.yMax()-first*resolution) continue;
                 if (options.checkCancelled) options.checkCancelled();
                 if (!source.cached.empty()) {
+                    flushUncached();
                     for (const auto& mesh:source.cached) batch.push_back(&mesh);
                 } else {
-                    render(strip,batch,options);
-                    batch.clear();
-                    for (const auto& input:read(*source.record,source.uri)) {
-                        auto mesh=prepare(input,spatial,projection.get(),false);
-                        toPixels(mesh,extent);
-                        render(strip,{&mesh},options);
-                    }
+                    pendingUncached.push_back(&source);
+                    if (pendingUncached.size()>=uncachedBatchLimit) flushUncached();
                 }
             }
+            flushUncached();
             render(strip,batch,options);
             for (int y=0;y<rows;++y) writeRow(strip.rgba.data()+std::size_t(y)*width*4);
             first+=rows;

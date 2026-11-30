@@ -8,7 +8,7 @@ std::string sha256(const std::string& bytes);
 std::string fileSha256(const fs::path& file);
 Json fileIdentity(const fs::path& file);
 Json checkpointConverterIdentity();
-void verifyInputIdentity(const Json& inputs,const std::function<void()>& checkCancelled={});
+void verifyInputIdentity(const Json& inputs,const std::function<void()>& checkCancelled={},unsigned threads=1);
 bool pathContains(const fs::path& parent,const fs::path& child);
 
 class Checkpoint {
@@ -24,7 +24,7 @@ public:
     void save(const std::string& key,Json value,const std::vector<std::string>& assets);
     std::uint64_t filesCompleted() const;
     bool wasResumed(const std::string& key) const;
-    void verifyAssets(bool finalized=false,const Json& derivedAssets=Json::object()) const;
+    void verifyAssets(bool finalized=false,const Json& derivedAssets=Json::object(),unsigned threads=1) const;
     void preserve();
 };
 }

@@ -40,6 +40,7 @@ bool isLocalSrs(const std::string& raw) {
 }
 }
 struct SpatialReference::Impl {
+    std::string srs;
     PJ_CONTEXT* context=nullptr;
     PJ* operation=nullptr;
     osg::Vec3d origin,ecefOrigin,derivativeStep;
@@ -49,6 +50,7 @@ struct SpatialReference::Impl {
 };
 SpatialReference::SpatialReference(const std::string& srs,const osg::Vec3d& origin):impl_(new Impl) {
     if(!finite(origin)) throw std::runtime_error("SRSOrigin 必须为有限坐标");
+    impl_->srs=srs;
     impl_->origin=origin;
     if(srs.rfind("ENU:",0)==0) {
         auto csv=srs.substr(4);std::stringstream in(csv);std::string text;std::vector<double> values;
@@ -116,6 +118,7 @@ SpatialReference::SpatialReference(const std::string& srs,const osg::Vec3d& orig
     if(!impl_->inverse.invert(impl_->placement)) throw std::runtime_error("无效空间基准矩阵");
 }
 SpatialReference::~SpatialReference()=default;
+SpatialReference SpatialReference::clone() const {return SpatialReference(impl_->srs,impl_->origin);}
 bool SpatialReference::localOnly() const {return impl_->localOnly;}
 bool SpatialReference::projected() const {return impl_->isProjected;}
 const osg::Matrixd& SpatialReference::placement() const {return impl_->placement;}

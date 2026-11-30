@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <deque>
 #include <fstream>
 #include <future>
@@ -552,6 +553,7 @@ struct Engine {
 // Observe actual external reads, including images outside the source directory.
 // Embedded image streams are already covered by the containing OSGB digest.
 struct InputReads final : osgDB::ReadFileCallback {
+    std::mutex mutex;
     Json inputs=Json::object();std::function<void()> checkCancelled;
     explicit InputReads(std::function<void()> check):checkCancelled(std::move(check)) {}
     fs::path before(const std::string& name,const osgDB::Options* options,bool allowMissingImage=false) {
@@ -562,12 +564,15 @@ struct InputReads final : osgDB::ReadFileCallback {
             throw std::runtime_error("无法绑定检查点外部输入: "+name);
         }
         auto file=fs::canonical(fs::u8path(resolved));auto identity=fileIdentity(file);
+        std::lock_guard<std::mutex> lock(mutex);
         auto found=inputs.find(file.u8string());
         if(found!=inputs.end() && *found!=identity) throw std::runtime_error("扫描期间输入发生变化: "+file.u8string());
         inputs[file.u8string()]=identity;return file;
     }
     void after(const fs::path& file) {
-        if(fileIdentity(file)!=inputs.at(file.u8string())) throw std::runtime_error("读取期间输入发生变化: "+file.u8string());
+        auto identity=fileIdentity(file);
+        std::lock_guard<std::mutex> lock(mutex);
+        if(identity!=inputs.at(file.u8string())) throw std::runtime_error("读取期间输入发生变化: "+file.u8string());
     }
     osgDB::ReaderWriter::ReadResult readNode(const std::string& name,const osgDB::Options* options) override {
         auto file=before(name,options);auto result=osgDB::Registry::instance()->readNodeImplementation(name,options);after(file);return result;
@@ -587,24 +592,74 @@ struct InputReads final : osgDB::ReadFileCallback {
 };
 Json inputIdentity(const Options& options,const osg::Vec3d& origin,const std::vector<fs::path>& entries,const fs::path& metadata) {
     osg::ref_ptr<InputReads> reads=new InputReads(options.checkCancelled);
-    Engine collector(options,origin);std::map<fs::path,unsigned> visited;
-    const auto walk=[&](auto&& self,const fs::path& file)->void {
-        auto& mark=visited[file];if(mark==1) throw std::runtime_error("检查点扫描检测到循环引用: "+file.u8string());
-        if(mark==2) return;mark=1;Pending pending;
-        {
-            osg::ref_ptr<osgDB::Options> readOptions=new osgDB::Options;
-            readOptions->setObjectCacheHint(osgDB::Options::CACHE_NONE);readOptions->setReadFileCallback(reads.get());
-            auto node=osgDB::readRefNodeFile(file.u8string(),readOptions.get());
-            if(!node) throw std::runtime_error("检查点扫描无法读取: "+file.u8string());
-            std::vector<GeometryInput> meshes;collector.collect(node.get(),osg::Matrixd::identity(),nullptr,file,meshes,pending);
-            for(const auto& mesh:meshes) {
-                auto texture=activeBaseColorTexture(mesh.state.get());
-                if(texture && !texture->getImage(0)) throw std::runtime_error("材质引用了缺失纹理: "+file.u8string());
+    const unsigned workers=std::min(std::max(1U,options.threads),std::max(1U,std::thread::hardware_concurrency()));
+    std::mutex queueMutex;std::condition_variable queueCv;
+    std::deque<fs::path> queue;std::set<fs::path> scheduled;
+    std::map<fs::path,std::vector<fs::path>> edges;
+    std::size_t inFlight=0;bool stopping=false;std::exception_ptr failure;
+    for(const auto& file:entries) {
+        auto canonical=fs::canonical(file);
+        if(scheduled.insert(canonical).second) queue.push_back(canonical);
+    }
+    auto worker=[&] {
+        Engine collector(options,origin);
+        for(;;) {
+            fs::path file;
+            {
+                std::unique_lock<std::mutex> lock(queueMutex);
+                queueCv.wait(lock,[&] {return stopping || !queue.empty() || inFlight==0;});
+                if(stopping || (queue.empty() && inFlight==0)) return;
+                file=std::move(queue.front());queue.pop_front();++inFlight;
+            }
+            try {
+                if(options.checkCancelled) options.checkCancelled();
+                Pending pending;
+                {
+                    osg::ref_ptr<osgDB::Options> readOptions=new osgDB::Options;
+                    readOptions->setObjectCacheHint(osgDB::Options::CACHE_NONE);readOptions->setReadFileCallback(reads.get());
+                    auto node=osgDB::readRefNodeFile(file.u8string(),readOptions.get());
+                    if(!node) throw std::runtime_error("检查点扫描无法读取: "+file.u8string());
+                    std::vector<GeometryInput> meshes;collector.collect(node.get(),osg::Matrixd::identity(),nullptr,file,meshes,pending);
+                    for(const auto& mesh:meshes) {
+                        auto texture=activeBaseColorTexture(mesh.state.get());
+                        if(texture && !texture->getImage(0)) throw std::runtime_error("材质引用了缺失纹理: "+file.u8string());
+                    }
+                }
+                std::vector<fs::path> children;children.reserve(pending.external.size());
+                for(const auto& ref:pending.external) children.push_back(ref.file);
+                {
+                    std::lock_guard<std::mutex> lock(queueMutex);
+                    edges[file]=children;
+                    for(const auto& child:children) if(scheduled.insert(child).second) queue.push_back(child);
+                    --inFlight;
+                }
+                queueCv.notify_all();
+            } catch(...) {
+                {
+                    std::lock_guard<std::mutex> lock(queueMutex);
+                    if(!failure) failure=std::current_exception();
+                    stopping=true;--inFlight;
+                }
+                queueCv.notify_all();
+                return;
             }
         }
-        for(const auto& ref:pending.external) self(self,ref.file);mark=2;
     };
-    for(const auto& file:entries) walk(walk,file);
+    if(workers<=1) worker();
+    else {
+        std::vector<std::future<void>> jobs;jobs.reserve(workers);
+        for(unsigned i=0;i<workers;++i) jobs.push_back(std::async(std::launch::async,worker));
+        for(auto& job:jobs) job.get();
+    }
+    if(failure) std::rethrow_exception(failure);
+    std::map<fs::path,unsigned> visited;
+    const auto detectCycle=[&](auto&& self,const fs::path& file)->void {
+        auto& mark=visited[file];if(mark==1) throw std::runtime_error("检查点扫描检测到循环引用: "+file.u8string());
+        if(mark==2) return;mark=1;
+        if(auto it=edges.find(file);it!=edges.end()) for(const auto& child:it->second) self(self,child);
+        mark=2;
+    };
+    for(const auto& file:entries) detectCycle(detectCycle,fs::canonical(file));
     if(fs::exists(metadata)) reads->inputs[fs::canonical(metadata).u8string()]=fileIdentity(metadata);
     return reads->inputs;
 }
@@ -789,43 +844,240 @@ Json convert(const Options& requested) {
     OutputTransaction transaction(options.output,checkpoint?checkpoint->work():fs::path());options.output=transaction.staging();
     auto verifyCurrentInputs=[&] {
         if(!checkpoint) return;
-        verifyInputIdentity(inputs,options.checkCancelled);
+        verifyInputIdentity(inputs,options.checkCancelled,std::min(options.threads,std::max(1U,std::thread::hardware_concurrency())));
         if(metadataIdentity!=(fs::exists(metadata)?fileIdentity(metadata):Json()) || roots(options.input)!=entrypoints)
             throw std::runtime_error("转换期间输入入口或坐标元数据发生变化");
     };
     const auto requestedThreads=options.threads;
-    options.threads=std::min({options.threads,std::max(1U,std::thread::hardware_concurrency()),static_cast<unsigned>(entrypoints.size())});
+    const auto hardwareThreads=std::max(1U,std::thread::hardware_concurrency());
+    options.threads=options.splitPagedLod
+        ? std::min({options.threads,hardwareThreads,static_cast<unsigned>(entrypoints.size())})
+        : std::min(options.threads,hardwareThreads);
     auto start=std::chrono::steady_clock::now();Json children=Json::array(),records=Json::array();osg::BoundingBoxd bounds;double error=0;
-    // 并发只发生在独立根块；每块内部按引用逐文件释放。预算门控只在驻留内存低于预算时提交下一块，
-    // 超出就先等最早一块结束，避免把并行峰值交给操作系统去挡。
+    // 默认采用瓦片级工作池并发（避免单索引入口 Block.osgb 或双块模型把多核压成 1-2 线程）；
+    // 预算门控只在驻留内存低于预算时并发调度下一个文件，超出则先等在途文件结束。
     const auto initialResident=residentBytes();ResidentSampler sampler;bool throttled=false;
     Json derivedAssets=Json::object();
     const auto topStaging=options.output/".top-building";
     const auto previewStaging=options.output/".preview-building";
     try {
-    std::deque<std::future<std::pair<FileResult,Json>>> jobs;bool stopping=false;std::exception_ptr failure;
-    for(std::size_t next=0;next<entrypoints.size()||!jobs.empty();) {
-        try {
-            if(resume) resume->check();
-            while(!stopping && next<entrypoints.size() && jobs.size()<options.threads) {
-                if(options.memoryBudgetBytes && !jobs.empty() && residentBytes()>=options.memoryBudgetBytes) {throttled=true;break;}
-                jobs.push_back(std::async(std::launch::async,[&options,&originVector,&entrypoints,&resume,index=next] {
-                    Engine engine(options,originVector,resume.get());auto result=engine.convertFile(entrypoints[index]);return std::make_pair(result,engine.records);
-                }));
-                ++next;
+    if(options.splitPagedLod || options.threads<=1) {
+        std::deque<std::future<std::pair<FileResult,Json>>> jobs;bool stopping=false;std::exception_ptr failure;
+        for(std::size_t next=0;next<entrypoints.size()||!jobs.empty();) {
+            try {
+                if(resume) resume->check();
+                while(!stopping && next<entrypoints.size() && jobs.size()<options.threads) {
+                    if(options.memoryBudgetBytes && !jobs.empty() && residentBytes()>=options.memoryBudgetBytes) {throttled=true;break;}
+                    jobs.push_back(std::async(std::launch::async,[&options,&originVector,&entrypoints,&resume,index=next] {
+                        Engine engine(options,originVector,resume.get());auto result=engine.convertFile(entrypoints[index]);return std::make_pair(result,engine.records);
+                    }));
+                    ++next;
+                }
+            } catch(const PauseRequested&) {stopping=true;}
+              catch(...) {stopping=true;failure=std::current_exception();}
+            if(jobs.empty()) break;
+            try {
+                auto [result,audit]=jobs.front().get();
+                if(!result.empty) {bounds.expandBy(result.bounds);error=std::max(error,result.error);children.push_back(result.root);}
+                for(auto& row:audit) records.push_back(std::move(row));
+            } catch(const PauseRequested&) {stopping=true;}
+              catch(...) {stopping=true;if(!failure) failure=std::current_exception();}
+            jobs.pop_front();
+        }
+        if(failure) std::rethrow_exception(failure);
+    } else {
+        struct PreparedNode {
+            fs::path file;fs::path manifest;Pending pending;Json saved;Json record;
+        };
+        auto instanceKeyFor=[](const fs::path& file,const osg::Matrixd& matrix) {
+            if(matrix.isIdentity()) return fileKey(file);
+            const auto* p=reinterpret_cast<const unsigned char*>(matrix.ptr());
+            return fileKey(file)+"-"+contentKey(Bytes(p,p+16*sizeof(double)));
+        };
+        std::mutex workMutex;std::condition_variable workCv;
+        std::deque<External> queue;std::set<std::string> scheduled;
+        std::map<std::string,PreparedNode> prepared;
+        std::size_t inFlight=0;bool stopping=false;bool pauseHit=false;std::exception_ptr failure;
+        for(const auto& entry:entrypoints) {
+            auto canonical=fs::canonical(entry);auto key=instanceKeyFor(canonical,osg::Matrixd::identity());
+            if(scheduled.insert(key).second) queue.push_back({canonical,osg::Matrixd::identity()});
+        }
+        auto worker=[&] {
+            Engine engine(options,originVector,resume.get());
+            for(;;) {
+                External task;
+                {
+                    std::unique_lock<std::mutex> lock(workMutex);
+                    workCv.wait(lock,[&] {
+                        if(stopping) return true;
+                        if(queue.empty()) return inFlight==0;
+                        if(options.memoryBudgetBytes && inFlight>0 && residentBytes()>=options.memoryBudgetBytes) {
+                            throttled=true;return false;
+                        }
+                        return true;
+                    });
+                    if(stopping || (queue.empty() && inFlight==0)) return;
+                    task=std::move(queue.front());queue.pop_front();++inFlight;
+                }
+                try {
+                    if(options.checkCancelled) options.checkCancelled();
+                    if(resume) resume->check();
+                    auto file=fs::canonical(task.file);auto key=instanceKeyFor(file,task.matrix);
+                    auto entryLock=resume?resume->checkpoint.lockEntry(key):std::unique_lock<std::mutex>();
+                    if(resume) resume->check();
+                    Pending pending;Json contents=Json::array(),saved;
+                    fs::path manifest=options.output/"tiles"/(key+".json");
+                    const auto matrixValues=std::vector<double>(task.matrix.ptr(),task.matrix.ptr()+16);
+                    if(resume) saved=resume->checkpoint.entry(key);
+                    if(!saved.is_null()) {
+                        const auto& p=saved.at("prepared");const auto& record=p.at("record");
+                        if(record.at("source")!=file.u8string() || record.at("sourceTransform")!=matrixValues) throw std::runtime_error("检查点文件实例键冲突");
+                        pending.json=p.at("json");pending.bounds=restoredBounds(p.at("bounds"));pending.error=p.value("error",0.0);
+                        for(const auto& ref:p.value("dependencies",Json::array())) {
+                            auto values=ref.at("matrix").get<std::vector<double>>();
+                            if(values.size()!=16) throw std::runtime_error("检查点依赖矩阵错误");
+                            pending.dependencies.push_back({fs::u8path(ref.at("file").get<std::string>()),osg::Matrixd(values.data())});
+                        }
+                        for(const auto& ref:p.at("external")) {
+                            auto matrix=ref.at("matrix").get<std::vector<double>>();if(matrix.size()!=16) throw std::runtime_error("检查点矩阵错误");
+                            pending.external.push_back({fs::u8path(ref.at("file").get<std::string>()),osg::Matrixd(matrix.data())});
+                        }
+                        contents=record.at("content");resume->reusedFile(key);
+                    } else {
+                        if(resume) resume->checkSource(file);
+                        osg::ref_ptr<osgDB::Options> readOptions=new osgDB::Options;
+                        readOptions->setObjectCacheHint(osgDB::Options::CACHE_NONE);
+                        auto node=osgDB::readRefNodeFile(file.u8string(),readOptions.get());
+                        if(!node) throw std::runtime_error("OSGB 读取失败: "+file.u8string());
+                        std::vector<GeometryInput> meshes;
+                        engine.collect(node.get(),task.matrix,nullptr,file,meshes,pending);
+                        if(!meshes.empty()) {
+                            auto name=key+".glb";ContentResult result;
+                            try {result=writeGlb(meshes,options.output/"content"/name,options.output/"textures",options.preserveEncoded,engine.spatial.projected()?&engine.spatial:nullptr,options.compressGeometry,options.quantizeGeometry,&options);}
+                            catch(const std::exception& err) {throw std::runtime_error("内容转换失败 ["+file.u8string()+"]: "+err.what());}
+                            pending.bounds=result.bounds;pending.json["content"]={{"uri","../content/"+name}};
+                            contents.push_back({{"uri","content/"+name},{"vertices",result.vertices},{"triangles",result.triangles},
+                                {"bytes",result.bytes},{"coordinateRoundingErrorMeters",result.coordinateRoundingError},
+                                {"geometryRawBytes",result.geometryRawBytes},{"geometryStoredBytes",result.geometryStoredBytes},
+                                {"compressedViews",result.compressedViews},{"images",result.imageAudit},
+                                {"originalFloatBytes",result.originalFloatBytes},{"quantizationErrorMeters",result.quantizationErrorMeters},{"draco",result.dracoAudit}});
+                        }
+                    }
+                    Json record={{"source",file.u8string()},{"sourceBytes",fs::file_size(file)},
+                                 {"sourceTransform",matrixValues},{"tileset","tiles/"+manifest.filename().u8string()},{"content",contents}};
+                    if(resume && saved.is_null()) {
+                        resume->checkSource(file);Json references=Json::array();
+                        for(const auto& ref:pending.external) references.push_back({{"file",ref.file.u8string()},
+                            {"matrix",std::vector<double>(ref.matrix.ptr(),ref.matrix.ptr()+16)}});
+                        Json dependencies=Json::array();
+                        for(const auto& ref:pending.dependencies) dependencies.push_back({{"file",ref.file.u8string()},
+                            {"matrix",std::vector<double>(ref.matrix.ptr(),ref.matrix.ptr()+16)}});
+                        saved={{"complete",false},{"prepared",{{"record",record},{"json",pending.json},
+                            {"bounds",savedBounds(pending.bounds)},{"error",pending.error},{"external",references},{"dependencies",dependencies}}}};
+                        resume->checkpoint.save(key,saved,recordAssets(record,false));
+                        if(options.event) options.event({{"type","file-complete"}});
+                    }
+                    PreparedNode preparedNode{file,manifest,std::move(pending),std::move(saved),std::move(record)};
+                    {
+                        std::lock_guard<std::mutex> lock(workMutex);
+                        for(const auto& dep:preparedNode.pending.dependencies) {
+                            auto depKey=instanceKeyFor(dep.file,dep.matrix);
+                            if(scheduled.insert(depKey).second) queue.push_back(dep);
+                        }
+                        for(const auto& ref:preparedNode.pending.external) {
+                            auto refKey=instanceKeyFor(ref.file,ref.matrix);
+                            if(scheduled.insert(refKey).second) queue.push_back(ref);
+                        }
+                        prepared.emplace(key,std::move(preparedNode));
+                        --inFlight;
+                    }
+                    workCv.notify_all();
+                } catch(const PauseRequested&) {
+                    {
+                        std::lock_guard<std::mutex> lock(workMutex);
+                        pauseHit=true;stopping=true;--inFlight;
+                    }
+                    workCv.notify_all();
+                    return;
+                } catch(...) {
+                    {
+                        std::lock_guard<std::mutex> lock(workMutex);
+                        if(!failure) failure=std::current_exception();
+                        stopping=true;--inFlight;
+                    }
+                    workCv.notify_all();
+                    return;
+                }
             }
-        } catch(const PauseRequested&) {stopping=true;}
-          catch(...) {stopping=true;failure=std::current_exception();}
-        if(jobs.empty()) break;
-        try {
-            auto [result,audit]=jobs.front().get();
+        };
+        std::vector<std::future<void>> pool;pool.reserve(options.threads);
+        for(unsigned i=0;i<options.threads;++i) pool.push_back(std::async(std::launch::async,worker));
+        for(auto& job:pool) job.get();
+        if(failure) std::rethrow_exception(failure);
+        if(pauseHit) throw PauseRequested{};
+        if(options.checkCancelled) options.checkCancelled();
+        if(resume) resume->check();
+        std::map<std::string,FileResult> assembled;std::set<fs::path> active;
+        auto assemble=[&](auto&& self,const fs::path& file,const osg::Matrixd& matrix)->FileResult {
+            if(options.checkCancelled) options.checkCancelled();
+            auto canonical=fs::canonical(file);auto key=instanceKeyFor(canonical,matrix);
+            if(active.count(canonical)) throw std::runtime_error("检测到循环 OSGB 引用: "+canonical.u8string());
+            if(auto it=assembled.find(key);it!=assembled.end()) return it->second;
+            if(resume) resume->check();
+            active.insert(canonical);
+            auto& node=prepared.at(key);
+            for(const auto& dep:node.pending.dependencies) self(self,dep.file,dep.matrix);
+            Json tileChildren=Json::array();double childError=0;std::set<std::string> references;
+            for(const auto& ext:node.pending.external) {
+                if(!references.insert(instanceKeyFor(ext.file,ext.matrix)).second) continue;
+                auto child=self(self,ext.file,ext.matrix);
+                if(child.empty) continue;
+                tileChildren.push_back(child.root);
+                node.pending.bounds.expandBy(child.bounds);childError=std::max(childError,child.error);
+            }
+            if(!node.pending.bounds.valid()) {
+                if(resume && !node.saved.value("complete",false)) {
+                    node.saved["complete"]=true;node.saved["empty"]=true;
+                    resume->checkpoint.save(key,node.saved,{});
+                }
+                FileResult result{node.manifest,{},0,Json(),true};assembled[key]=result;active.erase(canonical);
+                if(options.checkCancelled) options.checkCancelled();
+                if(!resume && options.event) options.event({{"type","file-complete"}});
+                if(resume) resume->check();
+                return result;
+            }
+            double tileError=node.pending.error;
+            if(!tileChildren.empty()) {
+                double extent=std::max({node.pending.bounds.xMax()-node.pending.bounds.xMin(),
+                                        node.pending.bounds.yMax()-node.pending.bounds.yMin(),
+                                        node.pending.bounds.zMax()-node.pending.bounds.zMin()});
+                tileError=childError>0?childError*2.0:extent/50.0;
+            }
+            node.pending.json["boundingVolume"]=boundingBoxJson(node.pending.bounds);
+            node.pending.json["geometricError"]=tileError;
+            node.pending.json["refine"]=node.pending.json.value("refine","REPLACE");
+            node.pending.error=tileError;
+            if(!tileChildren.empty()) node.pending.json["children"]=tileChildren;
+            Json tile={{"asset",{{"version","1.1"},{"generator",kAssetGenerator}}},{"geometricError",tileError},{"root",node.pending.json}};
+            if(resume && node.saved.at("complete").get<bool>()) {
+                if(Json::parse(readBytes(node.manifest))!=tile) throw std::runtime_error("检查点引用子树与已完成清单不一致");
+            } else {
+                atomicJson(node.manifest,tile);
+                if(resume) {node.saved["complete"]=true;resume->checkpoint.save(key,node.saved,recordAssets(node.record,true));}
+            }
+            records.push_back(std::move(node.record));
+            FileResult result{node.manifest,node.pending.bounds,tileError,std::move(node.pending.json),false};
+            assembled[key]=result;active.erase(canonical);
+            if(options.checkCancelled) options.checkCancelled();
+            if(!resume && options.event) options.event({{"type","file-complete"}});
+            if(resume) resume->check();
+            return result;
+        };
+        for(const auto& entry:entrypoints) {
+            auto result=assemble(assemble,entry,osg::Matrixd::identity());
             if(!result.empty) {bounds.expandBy(result.bounds);error=std::max(error,result.error);children.push_back(result.root);}
-            for(auto& row:audit) records.push_back(std::move(row));
-        } catch(const PauseRequested&) {stopping=true;}
-          catch(...) {stopping=true;if(!failure) failure=std::current_exception();}
-        jobs.pop_front();
+        }
     }
-    if(failure) std::rethrow_exception(failure);
     if(options.checkCancelled) options.checkCancelled();
     if(resume) resume->check();
     if(children.empty() || !bounds.valid()) throw std::runtime_error("节点既无有效几何也无可达分页内容");
@@ -925,6 +1177,7 @@ Json convert(const Options& requested) {
         };
         for(const auto& child:root["children"]) frontier(frontier,child);
         auto topOptions=options;topOptions.event=emit;topOptions.output=topStaging;
+        topOptions.threads=std::min(requestedThreads,hardwareThreads);
         topOptions.checkCancelled=[&] {if(options.checkCancelled) options.checkCancelled();if(resume) resume->check();};
         auto top=nt::rebuildTop(std::move(sources),topOptions,spatial.projected()?&spatial:nullptr);
         // Derived assets are disposable until the entire Top tree is ready.
@@ -1049,12 +1302,12 @@ Json convert(const Options& requested) {
     atomicJson(options.output/"tileset.json",{{"asset",{{"version","1.1"},{"generator",kAssetGenerator}}},{"geometricError",error},{"root",root}});
     if(options.checkCancelled) options.checkCancelled();
     // 发布前只读完整性校验；暂停与续转也不能绕过资产门禁。
-    validateStagedOutput(transaction.staging());
+    validateStagedOutput(transaction.staging(),std::min(requestedThreads,hardwareThreads));
     report["elapsedSeconds"]=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
     report["peakResidentBytes"]=sampler.peak();
     atomicJson(options.output/"conversion-report.json",report);
     transaction.commit([&] {if(options.checkCancelled) options.checkCancelled();if(resume) resume->check();},
-                       [&] {verifyCurrentInputs();if(checkpoint) checkpoint->verifyAssets(true,derivedAssets);});
+                       [&] {verifyCurrentInputs();if(checkpoint) checkpoint->verifyAssets(true,derivedAssets,std::min(requestedThreads,hardwareThreads));});
     emit({{"type","progress"},{"stage","done"},{"done",processed},{"total",processed},{"unit","files"}});
     return report;
     } catch(const PauseRequested&) {

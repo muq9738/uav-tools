@@ -14,6 +14,7 @@
 #include <iostream>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 using namespace nt;
 void require(bool condition,const std::string& message) {if(!condition) throw std::runtime_error(message);}
@@ -240,6 +241,16 @@ int main(int argc,char** argv) {
         }
         writeNode(branches,temp/"branches/root.osgb");
         auto branched=convert(options(temp/"branches/root.osgb",temp/"out-branches"));
+        {
+            auto singleRootSerial=options(temp/"branches/root.osgb",temp/"out-branches-t1");singleRootSerial.threads=1;
+            auto singleRootParallel=options(temp/"branches/root.osgb",temp/"out-branches-t4");singleRootParallel.threads=4;
+            auto r1=convert(singleRootSerial);auto r4=convert(singleRootParallel);
+            const auto expectedThreads=std::min(4U,std::max(1U,std::thread::hardware_concurrency()));
+            require(r4["threads"]==expectedThreads && r4["files"]==r1["files"] &&
+                    readBytes(singleRootParallel.output/"tileset.json")==readBytes(singleRootSerial.output/"tileset.json") &&
+                    readBytes(singleRootParallel.output/rasterPath)==readBytes(singleRootSerial.output/rasterPath),
+                    "单根多瓦片应按瓦片池并发且产物与单线程一致");checks++;
+        }
         for(const auto& row:branched["records"]) if(fs::path(row["source"].get<std::string>()).filename()=="root.osgb") {
             require(row["content"].size()==1,"同一源文件不能拆为多个替换单元");
             auto model=gltf(temp/"out-branches"/row["content"][0]["uri"].get<std::string>());

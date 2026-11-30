@@ -10,5 +10,5 @@ struct OutputValidationStats {
 // 对外开放仅用于故障夹具，产品路径使用 validateStagedOutput。
 void validateTilesetDocument(const Json& document, const fs::path& documentPath);
 // 校验暂存目录的主入口、分文件清单、内容、图片、包围体与误差。
-OutputValidationStats validateStagedOutput(const fs::path& staging);
+OutputValidationStats validateStagedOutput(const fs::path& staging, unsigned threads = 1);
 }

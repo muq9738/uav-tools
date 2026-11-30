@@ -2,11 +2,14 @@
 #include "orthophoto.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -102,12 +105,44 @@ Json fileIdentity(const fs::path& file) {return {{"bytes",fs::file_size(file)},{
 bool pathContains(const fs::path& parent,const fs::path& child) {
     auto p=parent.begin(),c=child.begin();for(;p!=parent.end();++p,++c) if(c==child.end() || *p!=*c) return false;return true;
 }
-void verifyInputIdentity(const Json& inputs,const std::function<void()>& checkCancelled) {
-    for(auto it=inputs.begin();it!=inputs.end();++it) {
-        if(checkCancelled) checkCancelled();
-        auto file=fs::u8path(it.key());
-        if(!fs::is_regular_file(file) || fileIdentity(file)!=it.value()) throw std::runtime_error("检查点输入内容发生变化: "+it.key());
+void verifyInputIdentity(const Json& inputs,const std::function<void()>& checkCancelled,unsigned threads) {
+    std::vector<std::pair<std::string,const Json*>> items;
+    items.reserve(inputs.size());
+    for(auto it=inputs.begin();it!=inputs.end();++it) items.emplace_back(it.key(),&it.value());
+    const unsigned workers=std::min<unsigned>(
+        std::max(1U,threads),
+        static_cast<unsigned>(std::min<std::size_t>(items.size(),std::max(1U,std::thread::hardware_concurrency()))));
+    if(workers<=1) {
+        for(const auto& [key,expected]:items) {
+            if(checkCancelled) checkCancelled();
+            auto file=fs::u8path(key);
+            if(!fs::is_regular_file(file) || fileIdentity(file)!=*expected) throw std::runtime_error("检查点输入内容发生变化: "+key);
+        }
+        return;
     }
+    std::atomic<std::size_t> next{0};std::atomic<bool> stop{false};
+    std::exception_ptr failure;std::mutex errorMutex;
+    auto run=[&] {
+        try {
+            for(;;) {
+                if(stop.load(std::memory_order_relaxed)) return;
+                auto i=next.fetch_add(1,std::memory_order_relaxed);
+                if(i>=items.size()) return;
+                if(checkCancelled) checkCancelled();
+                auto file=fs::u8path(items[i].first);
+                if(!fs::is_regular_file(file) || fileIdentity(file)!=*items[i].second)
+                    throw std::runtime_error("检查点输入内容发生变化: "+items[i].first);
+            }
+        } catch(...) {
+            stop.store(true,std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(errorMutex);
+            if(!failure) failure=std::current_exception();
+        }
+    };
+    std::vector<std::future<void>> jobs;jobs.reserve(workers);
+    for(unsigned w=0;w<workers;++w) jobs.push_back(std::async(std::launch::async,run));
+    for(auto& job:jobs) job.get();
+    if(failure) std::rethrow_exception(failure);
 }
 struct Checkpoint::Impl {
     fs::path directory;std::string identity;Json state;
@@ -220,25 +255,69 @@ void Checkpoint::save(const std::string& key,Json value,const std::vector<std::s
 }
 std::uint64_t Checkpoint::filesCompleted() const {std::lock_guard<std::mutex> guard(impl_->mutex);return impl_->entries.size();}
 bool Checkpoint::wasResumed(const std::string& key) const {return impl_->resumed.count(key)!=0;}
-void Checkpoint::verifyAssets(bool finalized,const Json& derivedAssets) const {
+void Checkpoint::verifyAssets(bool finalized,const Json& derivedAssets,unsigned threads) const {
     std::lock_guard<std::mutex> guard(impl_->mutex);std::set<std::string> expected;
     if(finalized) {expected.insert("tileset.json");expected.insert("conversion-report.json");}
+    struct FileCheck { fs::path file; Json expected; std::string errorMsg; };
+    std::vector<FileCheck> fileChecks;
     for(auto it=derivedAssets.begin();it!=derivedAssets.end();++it) {
-        if(!finalized || fileIdentity(assetPath(work(),it.key()))!=it.value()) throw std::runtime_error("派生 Top 资产在发布前改变");
+        if(!finalized) throw std::runtime_error("派生 Top 资产在发布前改变");
+        fileChecks.push_back({assetPath(work(),it.key()),it.value(),"派生 Top 资产在发布前改变"});
         expected.insert(it.key());
     }
     if(sha256(unseal(directory()/"identity.json").dump())!=impl_->identity || unseal(directory()/"state.json")!=impl_->state)
         throw std::runtime_error("检查点身份或总账在转换期间改变");
     if(static_cast<std::size_t>(std::distance(fs::directory_iterator(directory()/"entries"),fs::directory_iterator()))!=impl_->entries.size())
         throw std::runtime_error("检查点含未登记记录");
+    std::vector<std::pair<std::string,const Json*>> entryChecks;
+    entryChecks.reserve(impl_->entries.size());
     for(const auto& item:impl_->entries) {
-        if(unseal(directory()/"entries"/(item.first+".json"))!=item.second) throw std::runtime_error("检查点记录在转换期间改变");
+        entryChecks.emplace_back(item.first,&item.second);
         for(auto it=item.second.at("assets").begin();it!=item.second.at("assets").end();++it) {
             auto file=assetPath(work(),it.key());
-            if(!fs::is_regular_file(fs::symlink_status(file)) || fileIdentity(file)!=it.value()) throw std::runtime_error("检查点资产在转换期间改变: "+it.key());
+            fileChecks.push_back({file,it.value(),"检查点资产在转换期间改变: "+it.key()});
             expected.insert(it.key());
         }
     }
+    const unsigned workers=std::min<unsigned>(
+        std::max(1U,threads),
+        static_cast<unsigned>(std::max(1U,std::thread::hardware_concurrency())));
+    auto runParallel=[&](std::size_t total,auto&& fn) {
+        if(workers<=1 || total<=1) {
+            for(std::size_t i=0;i<total;++i) fn(i);
+            return;
+        }
+        std::atomic<std::size_t> next{0};std::atomic<bool> stop{false};
+        std::exception_ptr failure;std::mutex errorMutex;
+        const unsigned wCount=std::min<unsigned>(workers,static_cast<unsigned>(total));
+        auto worker=[&] {
+            try {
+                for(;;) {
+                    if(stop.load(std::memory_order_relaxed)) return;
+                    auto i=next.fetch_add(1,std::memory_order_relaxed);
+                    if(i>=total) return;
+                    fn(i);
+                }
+            } catch(...) {
+                stop.store(true,std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(errorMutex);
+                if(!failure) failure=std::current_exception();
+            }
+        };
+        std::vector<std::future<void>> jobs;jobs.reserve(wCount);
+        for(unsigned w=0;w<wCount;++w) jobs.push_back(std::async(std::launch::async,worker));
+        for(auto& job:jobs) job.get();
+        if(failure) std::rethrow_exception(failure);
+    };
+    runParallel(entryChecks.size(),[&](std::size_t i) {
+        if(unseal(directory()/"entries"/(entryChecks[i].first+".json"))!=*entryChecks[i].second)
+            throw std::runtime_error("检查点记录在转换期间改变");
+    });
+    runParallel(fileChecks.size(),[&](std::size_t i) {
+        const auto& check=fileChecks[i];
+        if(!fs::is_regular_file(fs::symlink_status(check.file)) || fileIdentity(check.file)!=check.expected)
+            throw std::runtime_error(check.errorMsg);
+    });
     for(const auto& file:fs::recursive_directory_iterator(work())) {
         if(fs::is_symlink(file.symlink_status())) throw std::runtime_error("检查点资产不能是符号链接");
         if(file.is_regular_file() && !expected.count(file.path().lexically_relative(work()).generic_u8string())) throw std::runtime_error("检查点含未登记资产");

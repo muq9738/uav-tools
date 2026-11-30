@@ -1,14 +1,18 @@
 #include "output_validation.hpp"
 #include "codecs.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 namespace nt {
 namespace {
@@ -23,6 +27,8 @@ struct ValidationContext {
     std::map<std::string, std::string> imageMimes;
     std::map<unsigned, Bytes> decodedViews;
     bool preview=false;
+    bool deferGlbs=false;
+    std::vector<std::pair<fs::path, fs::path>> pendingGlbs;
     OutputValidationStats stats;
 };
 
@@ -211,6 +217,10 @@ void validateGlb(const fs::path& path, const fs::path& document, ValidationConte
     auto canonical = fs::canonical(path, error);
     if(error) fail(document, "内容 GLB 无法解析: " + path.u8string());
     if(!context.glbs.insert(canonical.u8string()).second) return;
+    if(context.deferGlbs) {
+        context.pendingGlbs.emplace_back(std::move(canonical), document);
+        return;
+    }
     auto fileSize = fs::file_size(path, error);
     if(error || fileSize < 12) fail(path, "GLB 文件过短，头部不完整");
     std::ifstream input(path, std::ios::binary);
@@ -718,6 +728,55 @@ void validateManifestFile(const fs::path& file, ValidationContext& context, cons
     auto document = parseJsonFile(canonical, label);
     validateManifest(document, canonical, context);
 }
+void flushPendingGlbs(ValidationContext& context, unsigned threads) {
+    if(context.pendingGlbs.empty()) return;
+    const auto count = context.pendingGlbs.size();
+    const unsigned workers = std::min<unsigned>(
+        std::max(1U, threads),
+        static_cast<unsigned>(std::min<std::size_t>(count, std::max(1U, std::thread::hardware_concurrency()))));
+    if(workers <= 1) {
+        context.deferGlbs = false;
+        context.glbs.clear();
+        auto items = std::move(context.pendingGlbs);
+        context.pendingGlbs.clear();
+        for(const auto& [glbPath, docPath] : items) validateGlb(glbPath, docPath, context);
+        return;
+    }
+    std::atomic<std::size_t> nextIndex{0};
+    std::atomic<bool> stop{false};
+    std::exception_ptr failure;
+    std::mutex mergeMutex;
+    std::uint64_t mergedContents = 0, mergedEmbeddedImages = 0;
+    auto worker = [&] {
+        ValidationContext local;
+        local.stagingRoot = context.stagingRoot;
+        local.preview = context.preview;
+        try {
+            for(;;) {
+                if(stop.load(std::memory_order_relaxed)) return;
+                auto i = nextIndex.fetch_add(1, std::memory_order_relaxed);
+                if(i >= count) break;
+                validateGlb(context.pendingGlbs[i].first, context.pendingGlbs[i].second, local);
+            }
+            std::lock_guard<std::mutex> lock(mergeMutex);
+            mergedContents += local.stats.contents;
+            mergedEmbeddedImages += (local.stats.images - local.imageMimes.size());
+            for(auto& [k, v] : local.imageMimes) context.imageMimes.emplace(k, v);
+        } catch(...) {
+            stop.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(mergeMutex);
+            if(!failure) failure = std::current_exception();
+        }
+    };
+    std::vector<std::future<void>> jobs;
+    jobs.reserve(workers);
+    for(unsigned w = 0; w < workers; ++w) jobs.push_back(std::async(std::launch::async, worker));
+    for(auto& job : jobs) job.get();
+    if(failure) std::rethrow_exception(failure);
+    context.stats.contents += mergedContents;
+    context.stats.images += mergedEmbeddedImages + context.imageMimes.size();
+    context.pendingGlbs.clear();
+}
 }
 
 void validateTilesetDocument(const Json& document, const fs::path& documentPath) {
@@ -725,12 +784,13 @@ void validateTilesetDocument(const Json& document, const fs::path& documentPath)
     validateManifest(document, documentPath, context);
 }
 
-OutputValidationStats validateStagedOutput(const fs::path& staging) {
+OutputValidationStats validateStagedOutput(const fs::path& staging, unsigned threads) {
     std::error_code error;
     if(!fs::is_directory(staging, error)) fail(staging, "暂存目录不存在或不是目录");
     ValidationContext context;
     context.stagingRoot = fs::canonical(staging, error);
     if(error) fail(staging, "暂存目录无法解析");
+    context.deferGlbs = threads > 1;
     validateManifestFile(context.stagingRoot / "tileset.json", context, "主入口");
     auto mainDocument=parseJsonFile(context.stagingRoot/"tileset.json","主入口");
     if(mainDocument.value("root",Json::object()).value("geometricError",0.0)<=0.0)
@@ -773,6 +833,7 @@ OutputValidationStats validateStagedOutput(const fs::path& staging) {
             }
         }
     }
+    flushPendingGlbs(context, threads);
     if(report.contains("preview")) {
         const auto& summary=objectMember(report,"preview",reportPath,"preview");
         if(stringMember(summary,"status",reportPath,"preview.status")!="complete" ||
@@ -780,8 +841,9 @@ OutputValidationStats validateStagedOutput(const fs::path& staging) {
            stringMember(summary,"algorithm",reportPath,"preview.algorithm")!="mesh-preview-v2" ||
            stringMember(summary,"geometryEncoding",reportPath,"preview.geometryEncoding")!="EXT_meshopt_compression+KHR_mesh_quantization" ||
            stringMember(summary,"textureFormat",reportPath,"preview.textureFormat")!="original") fail(reportPath,"预览摘要与 mesh-preview-v2 契约不一致");
-        ValidationContext preview;preview.preview=true;preview.stagingRoot=context.stagingRoot;
+        ValidationContext preview;preview.preview=true;preview.stagingRoot=context.stagingRoot;preview.deferGlbs=threads>1;
         validateManifestFile(preview.stagingRoot/"preview/tileset.json",preview,"轻量预览入口");
+        flushPendingGlbs(preview, threads);
         auto previewReportPath=preview.stagingRoot/"preview/preview-report.json";
         if(!fs::is_regular_file(previewReportPath,error)) fail(previewReportPath,"缺少轻量预览详细报告");
         auto previewReport=parseJsonFile(previewReportPath,"轻量预览详细报告");
