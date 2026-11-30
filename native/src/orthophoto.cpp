@@ -19,8 +19,18 @@
 
 namespace nt {
 namespace {
-constexpr double resolution = 0.05;
+constexpr double singleHouseResolution = 0.02;
+constexpr double largeSceneResolution = 0.05;
+constexpr double singleHouseMaxSpanMeters = 300.0;
+constexpr int ssaaFactor = 2;
+constexpr int orthoTileSize = 256;
 using Positions = std::vector<osg::Vec3d>;
+
+double chooseResolution(const osg::BoundingBoxd& extent, double requested) {
+    if (requested > 0) return requested;
+    const double maxSpan = std::max(extent.xMax() - extent.xMin(), extent.yMax() - extent.yMin());
+    return maxSpan <= singleHouseMaxSpanMeters ? singleHouseResolution : largeSceneResolution;
+}
 
 using Projection=std::unique_ptr<PJ,decltype(&proj_destroy)>;
 struct LocalProjection {
@@ -81,7 +91,7 @@ osg::Vec3d rasterVertex(const GeometryInput& mesh,const osg::Array& array,unsign
     return project(projection,spatial.toLocal(source)*spatial.placement());
 }
 
-void writeSidecars(const fs::path& output,double west,double north,int epsg) {
+void writeSidecars(const fs::path& output,double west,double north,double resolution,int epsg) {
     // World files locate the center of the first pixel; GeoTIFF stores its outer edge.
     std::ostringstream world;
     world.imbue(std::locale::classic());
@@ -102,9 +112,9 @@ void writeSidecars(const fs::path& output,double west,double north,int epsg) {
     atomicWrite(output/orthoPrjPath,Bytes(wkt.begin(),wkt.end()));
 }
 
-int dimension(double span) {
+int dimension(double span,double resolution) {
     double pixels = std::ceil(span/resolution);
-    if (!std::isfinite(pixels) || pixels >= std::numeric_limits<int>::max()) throw std::runtime_error("Orthophoto exceeds the rasterizer dimension limit");
+    if (!std::isfinite(pixels) || pixels >= std::numeric_limits<int>::max()/ssaaFactor) throw std::runtime_error("Orthophoto exceeds the rasterizer dimension limit");
     return std::max(1,static_cast<int>(pixels));
 }
 
@@ -223,8 +233,8 @@ RasterMesh prepare(const GeometryInput& mesh,const SpatialReference& spatial,PJ*
     return result;
 }
 
-void toPixels(RasterMesh& mesh,const osg::BoundingBoxd& extent) {
-    for (auto& p:mesh.positions) p.set((p.x()-extent.xMin())/resolution,(extent.yMax()-p.y())/resolution,p.z());
+void toPixels(RasterMesh& mesh,const osg::BoundingBoxd& extent,double subResolution) {
+    for (auto& p:mesh.positions) p.set((p.x()-extent.xMin())/subResolution,(extent.yMax()-p.y())/subResolution,p.z());
 }
 
 void draw(Strip& strip,const RasterMesh& mesh,const Face& face,int first,int end) {
@@ -386,19 +396,25 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
     if (scanError) std::rethrow_exception(scanError);
     for (const auto& source:sources) extent.expandBy(source.bounds);
     if (!extent.valid()) throw std::runtime_error("No vertices in the orthophoto extent");
-    const int width=dimension(extent.xMax()-extent.xMin()),height=dimension(extent.yMax()-extent.yMin());
-    for (auto& source:sources) for (auto& mesh:source.cached) toPixels(mesh,extent);
+    const double resolution=chooseResolution(extent,options.orthoResolutionMeters);
+    const double subResolution=resolution/ssaaFactor;
+    const int width=dimension(extent.xMax()-extent.xMin(),resolution),height=dimension(extent.yMax()-extent.yMin(),resolution);
+    const int subWidth=width*ssaaFactor;
+    for (auto& source:sources) for (auto& mesh:source.cached) toPixels(mesh,extent,subResolution);
     const auto stripBudget=std::max<std::uint64_t>(budget-(initialCacheBudget-cacheLeft),1ULL<<20);
-    const int band=static_cast<int>(std::clamp<std::uint64_t>(stripBudget/(sizeof(double)+4)/width,1,1024));
+    const auto bytesPerOutputRow=std::uint64_t(subWidth)*ssaaFactor*(sizeof(double)+4);
+    const int band=static_cast<int>(std::clamp<std::uint64_t>(stripBudget/std::max<std::uint64_t>(1,bytesPerOutputRow),1,1024));
     fs::create_directories((options.output/orthoTiffPath).parent_path());
     const std::size_t decodeWorkers=std::max<std::size_t>(1,options.threads);
     const std::size_t uncachedBatchLimit=std::clamp<std::size_t>(decodeWorkers,1,16);
+    Bytes resolvedRow(std::size_t(width)*4);
     writeOrthophotoTiff(options.output/orthoTiffPath,width,height,extent.xMin(),extent.yMax(),resolution,epsg,[&](const auto& writeRow) {
         for (int first=0;first<height;) {
             if (options.checkCancelled) options.checkCancelled();
             int rows=std::min(band,height-first);
-            Strip strip{width,first,rows,{},{}};
-            std::size_t samples=std::size_t(rows)*width;
+            int subRows=rows*ssaaFactor;
+            Strip strip{subWidth,first*ssaaFactor,subRows,{},{}};
+            std::size_t samples=std::size_t(subRows)*subWidth;
             strip.rgba.resize(samples*4); strip.depth.assign(samples,-std::numeric_limits<double>::infinity());
             if (options.event) options.event({{"type","progress"},{"stage","orthophoto"},{"done",first},{"total",height},{"unit","rows"}});
             std::vector<const RasterMesh*> batch;
@@ -416,7 +432,7 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
                         if (options.checkCancelled) options.checkCancelled();
                         for (const auto& input:read(*pendingUncached[k]->record,pendingUncached[k]->uri)) {
                             auto mesh=prepare(input,localSpatial,localProj.get(),true);
-                            toPixels(mesh,extent);
+                            toPixels(mesh,extent,subResolution);
                             decoded[k].push_back(std::move(mesh));
                         }
                     }
@@ -438,7 +454,7 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
                                 if (options.checkCancelled) options.checkCancelled();
                                 for (const auto& input:read(*pendingUncached[k]->record,pendingUncached[k]->uri)) {
                                     auto mesh=prepare(input,localSpatial,localProj.get(),true);
-                                    toPixels(mesh,extent);
+                                    toPixels(mesh,extent,subResolution);
                                     decoded[k].push_back(std::move(mesh));
                                 }
                             }
@@ -471,15 +487,40 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
             }
             flushUncached();
             render(strip,batch,options);
-            for (int y=0;y<rows;++y) writeRow(strip.rgba.data()+std::size_t(y)*width*4);
+            // Resolve 2x2 sub-pixels with alpha-weighted unassociated color so silhouette
+            // edges stay anti-aliased without dark halos.
+            for (int y=0;y<rows;++y) {
+                const unsigned char* r0=strip.rgba.data()+std::size_t(y*ssaaFactor)*subWidth*4;
+                const unsigned char* r1=strip.rgba.data()+std::size_t(y*ssaaFactor+1)*subWidth*4;
+                for (int x=0;x<width;++x) {
+                    const unsigned char* s0=r0+std::size_t(x*ssaaFactor)*4;
+                    const unsigned char* s1=r0+std::size_t(x*ssaaFactor+1)*4;
+                    const unsigned char* s2=r1+std::size_t(x*ssaaFactor)*4;
+                    const unsigned char* s3=r1+std::size_t(x*ssaaFactor+1)*4;
+                    const unsigned sumA=unsigned(s0[3])+s1[3]+s2[3]+s3[3];
+                    unsigned char* dst=resolvedRow.data()+std::size_t(x)*4;
+                    if (sumA==0) {
+                        dst[0]=dst[1]=dst[2]=dst[3]=0;
+                    } else {
+                        for (int c=0;c<3;++c) {
+                            const unsigned sumC=unsigned(s0[c])*s0[3]+unsigned(s1[c])*s1[3]+
+                                                unsigned(s2[c])*s2[3]+unsigned(s3[c])*s3[3];
+                            dst[c]=static_cast<unsigned char>((sumC+sumA/2)/sumA);
+                        }
+                        dst[3]=static_cast<unsigned char>((sumA+2)/4);
+                    }
+                }
+                writeRow(resolvedRow.data());
+            }
             first+=rows;
         }
     });
     if (options.event) options.event({{"type","progress"},{"stage","orthophoto"},{"done",height},{"total",height},{"unit","rows"}});
     if (options.checkCancelled) options.checkCancelled();
-    writeSidecars(options.output,extent.xMin(),extent.yMax(),epsg);
+    writeSidecars(options.output,extent.xMin(),extent.yMax(),resolution,epsg);
     return {{"uri",orthoTiffPath},{"worldFileUri",orthoWorldPath},{"projectionUri",orthoPrjPath},
             {"width",width},{"height",height},{"metersPerPixel",resolution},
+            {"supersampling",ssaaFactor},{"tileSize",(width>=orthoTileSize && height>=orthoTileSize) ? orthoTileSize : 0},
             {"crs",epsg ? "EPSG:"+std::to_string(epsg) : "LOCAL"},{"upperLeftEdge",{extent.xMin(),extent.yMax()}}};
 }
 }

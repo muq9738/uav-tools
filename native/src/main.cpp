@@ -24,7 +24,7 @@ int runMain(int argc,char** argv) {
             nt::configureRuntime(nt::fs::u8path(argv[0]));std::cout<<nt::capabilities().dump()<<'\n';return 0;
         }
         if(argc<3) {
-            std::cout<<"用法: osgb-tiles INPUT OUTPUT [--threads N] [--memory-budget MIB] [--srs ENU:纬度,经度,高度] [--origin x,y,z] [--geometry raw|meshopt|draco] [--draco-speed 0|5|10] [--texture-format original|uastc|etc1s] [--embed-textures] [--texture-pixels] [--rebuild-top] [--top-seal-distance METERS] [--preview] [--json-events] [--cancel-file PATH] [--checkpoint-dir PATH] [--pause-file PATH] [--resume]\n"
+            std::cout<<"用法: osgb-tiles INPUT OUTPUT [--threads N] [--memory-budget MIB] [--srs ENU:纬度,经度,高度] [--origin x,y,z] [--geometry raw|meshopt|draco] [--draco-speed 0|5|10] [--texture-format original|uastc|etc1s] [--embed-textures] [--texture-pixels] [--rebuild-top] [--top-seal-distance METERS] [--ortho-resolution METERS] [--preview] [--json-events] [--cancel-file PATH] [--checkpoint-dir PATH] [--pause-file PATH] [--resume]\n"
                      <<"默认: threads=2, geometry=meshopt, memory-budget=0；--capabilities 输出机器可读契约。\n";
             return argc==2 && std::string(argv[1])=="--help"?0:2;
         }
@@ -63,6 +63,12 @@ int runMain(int argc,char** argv) {
                 double distance=0;try {distance=std::stod(value);} catch(const std::exception&) {throw std::runtime_error("top-seal-distance 必须为 0..2 的米数: "+value);}
                 if(!(distance>=0) || distance>2.) throw std::runtime_error("top-seal-distance 必须为 0..2 的米数: "+value);
                 options.topSealDistance=distance;
+            }
+            else if(arg=="--ortho-resolution") {
+                std::size_t parsed=0;
+                double meters=0;try {meters=std::stod(value,&parsed);} catch(const std::exception&) {throw std::runtime_error("ortho-resolution 必须为 0.005..1.0 的米数: "+value);}
+                if(parsed!=value.size() || !std::isfinite(meters) || meters<0.005 || meters>1.0) throw std::runtime_error("ortho-resolution 必须为 0.005..1.0 的米数: "+value);
+                options.orthoResolutionMeters=meters;
             }
             else if(arg=="--draco-speed") {
                 auto speed=integer(value);if(speed!=0 && speed!=5 && speed!=10) throw std::runtime_error("draco-speed 必须为 0/5/10");

@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.6.17
+
+- Export orthophotos at 2 cm per pixel for surveys up to 300 m across and 5 cm for larger surveys. Override the grid spacing with `--ortho-resolution` (0.005 to 1.0 metres per pixel).
+- Smooth silhouette edges with 2×2 supersampling and alpha-weighted color. Store large images in 256×256 tiles with lossless Deflate compression and horizontal prediction.
+- Embed the engineering coordinate system in model-local GeoTIFFs so standalone files retain their metre units.
+
 ## 0.6.16
 
 - Parallelized OSGB-to-3D-Tiles conversion across all reachable `PagedLOD` tiles with a bounded worker pool instead of limiting concurrency to top-level root entrypoints, eliminating single-threaded bottlenecks on single-index (`Block.osgb`) and few-block surveys while preserving deterministic output and memory-budget gating.

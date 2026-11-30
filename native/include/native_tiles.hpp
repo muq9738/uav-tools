@@ -101,6 +101,10 @@ struct Options {
     // Boundary weld tolerance for rebuilt ancestors, in metres. 0 disables
     // sealing. Clamped by the CLI to 0..2.
     double topSealDistance=2.;
+    // Orthophoto ground sample distance in metres/pixel. 0 selects adaptive
+    // high-definition defaults (0.02 m/px for small/single-house scenes <=300 m,
+    // 0.05 m/px for large village-scale surveys).
+    double orthoResolutionMeters=0.;
     // 实验：恢复同文件并列 PagedLOD 的独立细化单元；默认保持现有文件级树。
     bool splitPagedLod=false;
     // 仅显式启用时持久化文件边界；恢复必须完整验证身份与资产。

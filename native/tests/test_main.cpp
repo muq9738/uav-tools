@@ -60,11 +60,30 @@ std::vector<osg::Vec3d> worldPositions(const fs::path& file,const osg::Matrixd& 
 Bytes tiffPixels(const fs::path& file) {
     std::unique_ptr<TIFF,decltype(&TIFFClose)> tif(TIFFOpen(file.string().c_str(),"r"),TIFFClose);
     require(bool(tif),"TIFF open");
-    uint32_t height=0;
+    uint32_t width=0,height=0;
+    require(TIFFGetField(tif.get(),TIFFTAG_IMAGEWIDTH,&width),"TIFF width");
     require(TIFFGetField(tif.get(),TIFFTAG_IMAGELENGTH,&height),"TIFF height");
+    const std::size_t rowBytes=std::size_t(width)*4;
+    Bytes pixels(rowBytes*height);
+    if (TIFFIsTiled(tif.get())) {
+        uint32_t tw=0,th=0;
+        require(TIFFGetField(tif.get(),TIFFTAG_TILEWIDTH,&tw) && TIFFGetField(tif.get(),TIFFTAG_TILELENGTH,&th),"TIFF tile dims");
+        require(tw==256 && th==256,"Expected 256x256 tiled orthophoto");
+        Bytes tile(static_cast<std::size_t>(TIFFTileSize(tif.get())));
+        for (uint32_t y=0;y<height;y+=th) {
+            const uint32_t rows=std::min(th,height-y);
+            for (uint32_t x=0;x<width;x+=tw) {
+                require(TIFFReadTile(tif.get(),tile.data(),x,y,0,0)>=0,"TIFF tile read");
+                const uint32_t cols=std::min(tw,width-x);
+                for (uint32_t r=0;r<rows;++r)
+                    std::memcpy(pixels.data()+(std::size_t(y+r)*width+x)*4,tile.data()+std::size_t(r)*tw*4,std::size_t(cols)*4);
+            }
+        }
+        return pixels;
+    }
     const auto stride=TIFFScanlineSize(tif.get());
-    Bytes pixels(stride*height);
-    for (uint32_t y=0;y<height;++y) require(TIFFReadScanline(tif.get(),pixels.data()+stride*y,y)>=0,"TIFF scanline");
+    require(static_cast<std::size_t>(stride)==rowBytes,"TIFF scanline stride");
+    for (uint32_t y=0;y<height;++y) require(TIFFReadScanline(tif.get(),pixels.data()+rowBytes*y,y)>=0,"TIFF scanline");
     return pixels;
 }
 Bytes pngPixels(const fs::path& file) {
@@ -96,6 +115,12 @@ Options options(const fs::path& input,const fs::path& output) {
 }
 int main(int argc,char** argv) {
     try {
+        if (argc==3 && std::string(argv[1])=="--write-tiled-triangle") {
+            auto scaled=new osg::MatrixTransform(osg::Matrixd::scale(8,8,1));
+            scaled->addChild(triangle());
+            writeNode(scaled,fs::absolute(fs::u8path(argv[2])));
+            return 0;
+        }
         if (argc==3 && std::string(argv[1])=="--write-triangle") {
             writeNode(triangle(),fs::absolute(fs::u8path(argv[2])));
             return 0;
@@ -110,23 +135,32 @@ int main(int argc,char** argv) {
         require(plainManifest["root"]["geometricError"].get<double>()>0,"单层输入的主入口根误差必须为正，否则 Cesium 不遍历");checks++;
         auto local=options(temp/"plain.osgb",temp/"out-local");local.srs="LOCAL";
         const auto ortho=convert(local).at("orthophoto");
-        require(ortho.at("width")==20 && ortho.at("height")==20 && ortho.at("metersPerPixel")==0.05 &&
-                ortho.at("upperLeftEdge")==Json::array({0,1}) && ortho.at("crs")=="LOCAL","Local orthophoto grid");
+        require(ortho.at("width")==50 && ortho.at("height")==50 && ortho.at("metersPerPixel")==0.02 &&
+                ortho.at("supersampling")==2 && ortho.at("tileSize")==0 &&
+                ortho.at("upperLeftEdge")==Json::array({0,1}) && ortho.at("crs")=="LOCAL","Local high-def orthophoto grid");
         auto pixels=tiffPixels(local.output/ortho.at("uri").get<std::string>());
-        auto at=[&](int x,int y,int channel){return pixels.at((y*20+x)*4+channel);};
-        require(pixels.size()==20*20*4 && at(16,2,3)==0 && at(16,19,3)==255 && at(16,19,1)==64,"北朝上、透明背景和顶点颜色");checks++;
+        auto at=[&](int x,int y,int channel){return pixels.at((y*50+x)*4+channel);};
+        require(pixels.size()==50*50*4 && at(40,5,3)==0 && at(10,47,3)==255 && at(10,47,1)==64,"北朝上、透明背景和顶点颜色");
+        // Diagonal edge pixel (x=25, y=25 covers world [0.50,0.52]x[0.48,0.50]) must be anti-aliased
+        // with unassociated color preserved (no dark halo).
+        require(at(25,25,3)>0 && at(25,25,3)<255 && at(25,25,0)==255 && at(25,25,1)==64 && at(25,25,2)==32,
+                "2x2 SSAA diagonal edge anti-aliasing without dark halo");checks++;
+        auto explicitRes=local;explicitRes.output=temp/"out-local-5cm";explicitRes.orthoResolutionMeters=0.05;
+        const auto ortho5cm=convert(explicitRes).at("orthophoto");
+        require(ortho5cm.at("width")==20 && ortho5cm.at("height")==20 && ortho5cm.at("metersPerPixel")==0.05,
+                "Explicit orthophoto resolution override");checks++;
         auto scene=new osg::Group;
         auto rooftop=new osg::MatrixTransform(osg::Matrixd::translate(0,0,10));
         rooftop->addChild(triangle(true,false)); scene->addChild(rooftop); scene->addChild(triangle(true));
-        auto far=new osg::MatrixTransform(osg::Matrixd::translate(220,0.5,0));far->addChild(triangle(true));scene->addChild(far);
+        auto far=new osg::MatrixTransform(osg::Matrixd::translate(350,0.5,0));far->addChild(triangle(true));scene->addChild(far);
         writeNode(scene,temp/"wide.osgb");local.input=temp/"wide.osgb";local.output=temp/"out-wide";
         auto wide=convert(local);
         auto widePixels=tiffPixels(local.output/wide.at("orthophoto").at("uri").get<std::string>());
-        auto wideAt=[&](int x,int y,int c){return widePixels.at((y*4420+x)*4+c);};
-        require(wide["orthophoto"]["width"]==4420 && widePixels.size()==4420*30*4 &&
-                wideAt(10,9,3)==0 && wideAt(4410,9,1)==64 && wideAt(10,10,1)==255 && wideAt(30,10,3)==0 &&
-                wideAt(4410,19,3)==255 && wideAt(4410,20,3)==0 && wideAt(10,29,1)==255,
-                "Repeated TIFF rows preserve transparency, depth and changes between runs");checks++;
+        auto wideAt=[&](int x,int y,int c){return widePixels.at((y*7020+x)*4+c);};
+        require(wide["orthophoto"]["metersPerPixel"]==0.05 && wide["orthophoto"]["width"]==7020 && widePixels.size()==7020*30*4 &&
+                wideAt(10,9,3)==0 && wideAt(7010,9,1)==64 && wideAt(10,10,1)==255 && wideAt(30,10,3)==0 &&
+                wideAt(7010,19,3)==255 && wideAt(7010,20,3)==0 && wideAt(10,29,1)==255,
+                "Large scene (>300m) auto-selects 5cm and empty tiled TIFF preserves transparency and depth");checks++;
         auto uri=report["records"][0]["content"][0]["uri"].get<std::string>();auto doc=gltf(temp/"out-plain"/uri);
         require(doc["meshes"][0]["primitives"][0]["attributes"].contains("COLOR_0"),"顶点颜色丢失");checks++;
         auto zipped=convert(options(temp/"strip.osgb",temp/"out-strip"));
@@ -209,8 +243,11 @@ int main(int argc,char** argv) {
         auto serial=options(temp/"ortho-sheet.osgb",temp/"out-sheet-serial");serial.srs="LOCAL";serial.threads=1;
         auto threaded=serial;threaded.output=temp/"out-sheet-threaded";threaded.threads=4;
         auto sheetReport=convert(serial).at("orthophoto");
-        require(sheetReport.at("width")==2200 && sheetReport.at("height")==240 && convert(threaded).at("orthophoto")==sheetReport &&
-                readBytes(threaded.output/rasterPath)==readBytes(serial.output/rasterPath),"Orthophoto row workers must produce identical TIFFs");checks++;
+        require(sheetReport.at("metersPerPixel")==0.02 && sheetReport.at("width")==5500 && sheetReport.at("height")==600 &&
+                sheetReport.at("tileSize")==256 && convert(threaded).at("orthophoto")==sheetReport &&
+                readBytes(threaded.output/rasterPath)==readBytes(serial.output/rasterPath),"Orthophoto row workers must produce identical tiled TIFFs");
+        auto sheetPixels=tiffPixels(serial.output/rasterPath);
+        require(sheetPixels.size()==5500*600*4,"Tiled 256x256 orthophoto readable");checks++;
         auto rawOptions=options(temp/"texture+alpha.osgb",temp/"out-texture-pixels");rawOptions.preserveEncoded=false;
         auto raw=convert(rawOptions);require(raw["originalEncodedImages"]==0 && raw["imageReferences"]==1,"原始像素 PNG 路径失败");checks++;
         auto encodedPixels=pngPixels(imagePath);
