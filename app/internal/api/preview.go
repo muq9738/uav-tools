@@ -26,6 +26,10 @@ func (s *Server) handleTileAsset(w http.ResponseWriter, r *http.Request) {
 		writeJobError(w, err)
 		return
 	}
+	if job.Spec.Type == jobs.VideoFrames {
+		writeError(w, http.StatusNotFound, "抽帧任务没有瓦片资源")
+		return
+	}
 	if job.State != jobs.StateSucceeded {
 		writeError(w, http.StatusConflict, "任务尚未成功完成，不能预览")
 		return

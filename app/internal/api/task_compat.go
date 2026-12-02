@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/muq9738/uav-tools/app/internal/jobs"
+	"github.com/muq9738/uav-tools/app/internal/videoframes"
 )
 
 // compatCreateRequest 兼容外部切片任务 POST /task/create 的请求体结构。
@@ -25,20 +26,22 @@ type compatTaskOptions struct {
 }
 
 type compatTaskSettings struct {
-	SRS                    string `json:"srs"`
-	SRSOrigin              string `json:"srsOrigin"`
-	Is3DTiles1_1           *bool  `json:"is3DTiles1_1"`
-	NoLight                *bool  `json:"noLight"`
-	TextureFormat          string `json:"textureFormat"`
-	VertexCompressionLevel int    `json:"vertexCompressionLevel"`
-	BackFaceCulling        *bool  `json:"backFaceCulling"`
-	IsRebuildTop           bool   `json:"isRebuildTop"`
-	MandatoryDoubleSide    *bool  `json:"mandatoryDoubleSide"`
-	ComputedNormal         *bool  `json:"computedNormal"`
-	VertexCompress         *bool  `json:"vertexCompress"`
-	Preview                *bool  `json:"preview"`
-	Overwrite              *bool  `json:"overwrite"`
-	MaxConcurrency         int    `json:"maxConcurrency"`
+	SuperResolution        bool                `json:"superResolution"`
+	Region                 *videoframes.Region `json:"region"`
+	SRS                    string              `json:"srs"`
+	SRSOrigin              string              `json:"srsOrigin"`
+	Is3DTiles1_1           *bool               `json:"is3DTiles1_1"`
+	NoLight                *bool               `json:"noLight"`
+	TextureFormat          string              `json:"textureFormat"`
+	VertexCompressionLevel int                 `json:"vertexCompressionLevel"`
+	BackFaceCulling        *bool               `json:"backFaceCulling"`
+	IsRebuildTop           bool                `json:"isRebuildTop"`
+	MandatoryDoubleSide    *bool               `json:"mandatoryDoubleSide"`
+	ComputedNormal         *bool               `json:"computedNormal"`
+	VertexCompress         *bool               `json:"vertexCompress"`
+	Preview                *bool               `json:"preview"`
+	Overwrite              *bool               `json:"overwrite"`
+	MaxConcurrency         int                 `json:"maxConcurrency"`
 }
 
 // handleCompatCreateTask 接收通用倾斜摄影切片任务请求，映射为内部 jobs.Spec 并返回 201。
@@ -50,12 +53,13 @@ func (s *Server) handleCompatCreateTask(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	opts := request.Options
-	if opts.Type != "" && !strings.EqualFold(strings.TrimSpace(opts.Type), "TiltModelSlicing") {
+	kind := strings.TrimSpace(opts.Type)
+	if kind != "" && !strings.EqualFold(kind, "TiltModelSlicing") && !strings.EqualFold(kind, jobs.VideoFrames) {
 		writeError(w, http.StatusBadRequest, "不支持的任务类型："+opts.Type)
 		return
 	}
 	spec := mapCompatToSpec(opts)
-	job, err := s.options.Manager.Submit(spec)
+	job, err := s.submit(spec)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -70,6 +74,9 @@ func (s *Server) handleCompatCreateTask(w http.ResponseWriter, r *http.Request) 
 
 func mapCompatToSpec(opts compatTaskOptions) jobs.Spec {
 	settings := opts.Settings
+	if strings.EqualFold(strings.TrimSpace(opts.Type), jobs.VideoFrames) {
+		return jobs.Spec{Type: jobs.VideoFrames, Name: opts.Name, Input: strings.TrimSpace(opts.InputPath), Output: strings.TrimSpace(opts.OutputPath), Region: settings.Region, SuperResolution: settings.SuperResolution, Overwrite: settings.Overwrite != nil && *settings.Overwrite}
+	}
 
 	// 默认采用 Draco 压缩 + GLB 内嵌原始贴图 + 同步生成轻量预览，并允许清空覆盖已有输出目录，
 	// 兼容旧切片服务在上游重跑（复用原 out 目录）时的覆盖行为；

@@ -94,6 +94,42 @@ func TestCompatCreateTaskMapping(t *testing.T) {
 	}
 }
 
+func TestCompatVideoKeepsExistingPhotos(t *testing.T) {
+	runner := &captureRunner{}
+	manager, err := jobs.New(jobs.Config{Runner: runner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	server, _ := newTestServer(t, Options{Manager: manager, FFmpeg: "test-decoder"})
+	input := filepath.Join(t.TempDir(), "roof.MP4")
+	output := t.TempDir()
+	photo := filepath.Join(output, "original.jpg")
+	if err := os.WriteFile(input, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(photo, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	options := map[string]any{"type": jobs.VideoFrames, "inputPath": input, "outputPath": output}
+	payload := map[string]any{"options": options}
+	status, created := postJSON(t, server.URL+"/task/create", payload)
+	if status != http.StatusCreated {
+		t.Fatalf("submit: %d %v", status, created)
+	}
+	waitManagerState(t, manager, created["id"].(string), jobs.StateSucceeded)
+	if spec := runner.lastSpec(); spec.Type != jobs.VideoFrames || spec.Overwrite || spec.Name != "roof" {
+		t.Fatalf("unexpected spec: %+v", spec)
+	}
+	options["settings"] = map[string]bool{"overwrite": true}
+	if status, _ = postJSON(t, server.URL+"/task/create", payload); status != http.StatusBadRequest {
+		t.Fatalf("overwrite: %d", status)
+	}
+	if data, err := os.ReadFile(photo); err != nil || string(data) != "original" {
+		t.Fatalf("existing photo changed: %q, %v", data, err)
+	}
+}
+
 func TestCompatCreateTaskFallbackAndValidation(t *testing.T) {
 	runner := &captureRunner{}
 	manager, err := jobs.New(jobs.Config{Runner: runner})

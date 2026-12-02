@@ -49,4 +49,26 @@ SSE 含 state/progress/log 等通知及任务快照，连接在 paused 时保持
 
 预览入口为 `/viewer.html?job={id}`；带令牌部署时附加 `&token=…`。查看器对 tileset 及其派生 GLB、纹理请求使用 Bearer 头。静态界面、Cesium 脚本与 Worker 不含用户数据，不需要令牌；所有 `/api/` 接口仍要求令牌。任务非 `succeeded` 时资源接口返回 409，缺失文件或逃逸输出目录的符号链接返回 404。
 
+## 视频抽帧
+
+桌面、浏览器、`--headless` 使用同一队列。`GET /api/config` 的 `videoAvailable` 表示随包 FFmpeg 是否可用。通过 HTTP 或 HTTPS 向 `POST /api/jobs` 提交以下 JSON，服务返回 `201` 和任务对象，再用 `id` 查询进度、日志、SSE 和结果。
+
+```json
+{"type":"video-frames","input":"/data/flight.mp4","output":"/data/photos","region":{"x":0.2,"y":0.1,"w":0.4,"h":0.3}}
+```
+
+`input` 和 `output` 使用服务端文件系统路径。省略 `region` 时按全画面选帧。提供选区时，坐标以显示方向下首帧的左上角为原点，按宽高的比例填写。`POST /api/video/preview` 接受 `{"input":"/data/flight.mp4"}`，返回 `width`、`height`（原片像素）和 `image`（缩略 JPEG 的 data URL）。
+
+外部调用方也可以使用 `POST /task/create`，其响应与格式转换兼容。
+
+```json
+{"options":{"type":"video-frames","inputPath":"/data/flight.mp4","outputPath":"/data/photos"}}
+```
+
+`superResolution: true` 开启 2× 多帧超分。兼容接口使用 `options.settings.superResolution`。省略或传 `false` 时导出原尺寸照片。超分使用相同的选帧时间点，每张最多使用前后各两帧，在中心帧坐标系内配准并融合亮度细节。弱纹理、运动过快或匹配不可靠的区域使用中心帧插值。1080p 输出为 3840 × 2160，文件名包含 `_sr2x`。超分阶段 `progress.stage=super-resolution`，成功报告的 `superResolution` 为 `true`，`fused` 为至少有一个区域采用邻帧信息的照片数，缺省为零。
+
+兼容接口的可选目标框位于 `options.settings.region`。抽帧允许选择已有照片的目录，禁止 `overwrite:true`。两类任务共用并发数和输出目录占用检查。任务提交后，关闭页面或断开连接均可继续执行。
+
+选帧阶段 `progress.stage=select`，`done` 是目前选中的帧数，导出阶段 `stage=export`，`total` 是待导出的照片数。暂停时保存跟踪状态与已选帧，继续后从已保存的选帧位置恢复。导出阶段暂停后会重新编码本次选定的帧。成功后的 `report` 包含 `photos`（输出目录）、`count`、`width`、`height`、`positioned`、`tracked` 和 `relative`。其中后三项分别统计带定位、按目标选区评分和使用相对高程的照片数量。
+
 App/native 的事件、取消和分发合同见 [NATIVE-CONTRACT](NATIVE-CONTRACT.md)。

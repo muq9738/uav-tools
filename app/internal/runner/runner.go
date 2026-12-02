@@ -17,9 +17,11 @@ import (
 	"time"
 
 	"github.com/muq9738/uav-tools/app/internal/jobs"
+	"github.com/muq9738/uav-tools/app/internal/videoframes"
 )
 
 type Exec struct {
+	FFmpeg   string
 	Binary   string
 	once     sync.Once
 	features Features
@@ -144,7 +146,42 @@ func (e *Exec) SupportsPauseResume() bool {
 	return features.Available && features.PauseResume
 }
 
+func (e *Exec) extractVideo(ctx context.Context, spec jobs.Spec, control jobs.Control, sink jobs.Sink) (jobs.Result, error) {
+	if e.FFmpeg == "" {
+		return jobs.Result{ExitCode: 1}, errors.New("缺少随包 FFmpeg")
+	}
+	lastStage := ""
+	report, err := videoframes.ExtractControlled(ctx, e.FFmpeg, spec.Input, spec.Output, videoframes.Options{Region: spec.Region, SuperResolution: spec.SuperResolution}, videoframes.Control(control), func(p videoframes.Progress) {
+		if p.Phase != lastStage {
+			if p.Phase == "select" {
+				sink.Log("info", "正在分析视频并选择清晰帧")
+			} else if p.Phase == "super-resolution" {
+				sink.Log("info", fmt.Sprintf("已选定 %d 帧，开始 2× 多帧超分", p.Total))
+			} else {
+				sink.Log("info", fmt.Sprintf("正在导出 %d 张 JPEG", p.Total))
+			}
+			lastStage = p.Phase
+		}
+		sink.Progress(jobs.Progress{Stage: p.Phase, Done: p.Count, Total: p.Total, Unit: "frames", Source: "video"})
+	})
+	if errors.Is(err, videoframes.ErrPaused) {
+		return jobs.Result{Paused: true, ExitCode: 75, Report: json.RawMessage(`{"status":"paused"}`)}, nil
+	}
+	if control.CheckpointDir != "" {
+		os.RemoveAll(control.CheckpointDir)
+	}
+	if err != nil {
+		return jobs.Result{ExitCode: 1}, err
+	}
+	data, err := json.Marshal(report)
+	sink.Log("info", fmt.Sprintf("已导出 %d 张 %d×%d 照片，%d 张带定位", report.Count, report.Width, report.Height, report.Positioned))
+	return jobs.Result{Report: data}, err
+}
+
 func (e *Exec) Convert(ctx context.Context, spec jobs.Spec, control jobs.Control, sink jobs.Sink) (jobs.Result, error) {
+	if spec.Type == jobs.VideoFrames {
+		return e.extractVideo(ctx, spec, control, sink)
+	}
 	features := e.Features()
 	if !features.Available {
 		return jobs.Result{}, errors.New(features.Detail)

@@ -11,6 +11,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import urllib.request
+import zipfile
 
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, 'reconfigure'):
@@ -543,6 +546,38 @@ def finalize_distribution(path):
     return verify_distribution(path)
 
 
+def stage_video_decoder(root, cache):
+    # The pinned wheels contain standalone executables. Python is only used by the packager.
+    wheels = {
+        'darwin-arm64': ('40/5c/f3d8a657d362cc93b81aab8feda487317da5b5d31c0e1fdfd5e986e55d17', 'macosx_11_0_arm64', 'b1ae3173414b5fc5f538a726c4e48ea97edc0d2cdc11f103afee655c463fa742'),
+        'windows-amd64': ('2c/c6/fa760e12a2483469e2bf5058c5faff664acf66cadb4df2ad6205b016a73d', 'win_amd64', '02fa47c83703c37df6bfe4896aab339013f62bf02c5ebf2dce6da56af04ffc0a'),
+    }
+    if PLATFORM not in wheels:
+        return
+    prefix, tag, digest = wheels[PLATFORM]
+    url = f'https://files.pythonhosted.org/packages/{prefix}/imageio_ffmpeg-0.6.0-py3-none-{tag}.whl'
+    wheel = cache / 'video-ffmpeg.whl'
+    if not wheel.is_file() or sha(wheel) != digest:
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            download = Path(tmp) / 'ffmpeg.whl'
+            urllib.request.urlretrieve(url, download)
+            if sha(download) != digest:
+                raise RuntimeError('FFmpeg 下载校验失败')
+            download.replace(wheel)
+    binary = root / 'bin' / ('ffmpeg' + EXE)
+    notices = root / 'licenses' / 'bundled' / 'ffmpeg'
+    notices.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(wheel) as archive:
+        executable, = [name for name in archive.namelist() if name.startswith('imageio_ffmpeg/binaries/ffmpeg-')]
+        with archive.open(executable) as src, binary.open('wb') as dst:
+            shutil.copyfileobj(src, dst)
+        (notices / 'imageio-ffmpeg.LICENSE').write_bytes(archive.read('imageio_ffmpeg-0.6.0.dist-info/LICENSE'))
+    binary.chmod(0o755)
+    for license_file in (APP / 'sdk' / 'ffmpeg').glob('COPYING.*'):
+        shutil.copy2(license_file, notices)
+    (notices / 'SOURCE.txt').write_text(f'{url}\nSHA-256 {digest}\nhttps://github.com/imageio/imageio-ffmpeg/tree/v0.6.0\n' + output([binary, '-version']) + output([binary, '-L'], stderr=subprocess.DEVNULL), encoding='utf-8')
+
+
 def stage(binary, sdk, build_dir, vc_dirs=()):
     destination = APP / 'resources' / PLATFORM
     temporary = destination.with_name(PLATFORM + '.building')
@@ -649,6 +684,7 @@ def stage(binary, sdk, build_dir, vc_dirs=()):
             run(['patchelf', '--set-rpath', linux_runtime_rpath(relative), current])
 
     collect_licenses(sdk, build_dir, temporary, copied.values())
+    stage_video_decoder(temporary, build_dir)
     runtime_env = clean_runtime_environment()
     capabilities = json.loads(output([native, '--capabilities'], env=runtime_env))
     plugin_directories = [os.path.relpath(plugindir, bindir).replace(os.sep, '/')]

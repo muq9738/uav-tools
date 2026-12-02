@@ -19,6 +19,8 @@
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+#video-canvas { display: block; width: auto; max-width: 100%; height: auto; max-height: 42vh; margin: 8px 0; cursor: crosshair; touch-action: none; }
+#video-name, #terra-message { overflow-wrap: anywhere; }
 
 html, body { height: 100%; }
 body {

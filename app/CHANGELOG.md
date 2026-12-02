@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.6.19
+
+- Extract full-resolution JPEGs from MP4 videos in the new Video Frame Extraction tool. Preview the source resolution, optionally select a region to track, and retain frame timestamps and available DJI subtitle positioning.
+- Enable optional 2× multi-frame super-resolution to combine locally aligned luminance samples from up to four neighboring frames. Unmatched regions use center-frame interpolation. A 1920 × 1080 source produces 3840 × 2160 photos.
+- Submit extraction jobs from the desktop or over HTTP(S). Extraction and format conversion share a queue with progress, logs, pause, resume, and cancellation. Both platform packages include FFmpeg.
+
 ## 0.6.18
 
 - Eliminated multi-threaded global locale lock contention and string allocations in Draco compression and coverage verification by replacing `std::ostringstream` / `std::multiset<std::string>` with compact integer quantized keys and canonical face tuples.

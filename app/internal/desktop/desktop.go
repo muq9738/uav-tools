@@ -26,6 +26,14 @@ type Picker struct {
 
 // Pick 打开系统目录选择器，用户取消时返回空路径。
 func (p *Picker) Pick(ctx context.Context) (string, error) {
+	return p.open(ctx, mygo.OpenDialogOptions{Title: "选择目录", Directory: true})
+}
+
+func (p *Picker) PickVideo(ctx context.Context) (string, error) {
+	return p.open(ctx, mygo.OpenDialogOptions{Title: "选择航拍视频", Filters: []mygo.FileFilter{{Name: "MP4 视频", Extensions: []string{"mp4"}}}})
+}
+
+func (p *Picker) open(ctx context.Context, opts mygo.OpenDialogOptions) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -35,12 +43,9 @@ func (p *Picker) Pick(ctx context.Context) (string, error) {
 	if window == nil {
 		return "", errors.New("窗口尚未就绪，请稍后重试")
 	}
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Parent:      window,
-		Title:       "选择目录",
-		ButtonLabel: "选择",
-		Directory:   true,
-	})
+	opts.Parent = window
+	opts.ButtonLabel = "选择"
+	paths, err := mygo.Dialog.Open(opts)
 	if err != nil {
 		return "", err
 	}

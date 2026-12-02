@@ -1,4 +1,4 @@
-// Package jobs 管理 OSGB → 3D Tiles 转换任务：排队、执行、暂停、续转、取消、进度与日志。
+// Package jobs 管理工作台任务：排队、执行、暂停、续转、取消、进度与日志。
 //
 // 任务状态与日志是唯一事实来源：HTTP 服务、桌面窗口和命令行都只读这份状态，
 // 便于同一个转换器在服务器与桌面两种形态下表现一致。
@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/muq9738/uav-tools/app/internal/videoframes"
 )
 
 // State 是任务的对外状态。
@@ -39,24 +41,29 @@ func (s State) Terminal() bool {
 	return s == StateSucceeded || s == StateFailed || s == StateCanceled
 }
 
-// Spec 是一次转换请求的参数；与转换器命令行一一对应。
+const VideoFrames = "video-frames"
+
+// Spec describes a conversion (the default) or a video frame extraction.
 type Spec struct {
-	Name            string   `json:"name,omitempty"`
-	Input           string   `json:"input"`
-	Output          string   `json:"output"`
-	Threads         int      `json:"threads"`
-	SRS             string   `json:"srs,omitempty"`
-	Origin          string   `json:"origin,omitempty"`
-	Geometry        string   `json:"geometry"`
-	MemoryBudgetMiB uint64   `json:"memoryBudgetMiB"`
-	TexturePixels   bool     `json:"texturePixels,omitempty"`
-	EmbedTextures   bool     `json:"embedTextures,omitempty"`
-	Preview         bool     `json:"preview,omitempty"`
-	RebuildTop      bool     `json:"rebuildTop,omitempty"`
-	TopSealDistance *float64 `json:"topSealDistance,omitempty"`
-	TextureFormat   string   `json:"textureFormat,omitempty"`
-	DracoSpeed      *int     `json:"dracoSpeed,omitempty"`
-	Overwrite       bool     `json:"overwrite,omitempty"`
+	Type            string              `json:"type,omitempty"`
+	SuperResolution bool                `json:"superResolution,omitempty"`
+	Region          *videoframes.Region `json:"region,omitempty"`
+	Name            string              `json:"name,omitempty"`
+	Input           string              `json:"input"`
+	Output          string              `json:"output"`
+	Threads         int                 `json:"threads"`
+	SRS             string              `json:"srs,omitempty"`
+	Origin          string              `json:"origin,omitempty"`
+	Geometry        string              `json:"geometry"`
+	MemoryBudgetMiB uint64              `json:"memoryBudgetMiB"`
+	TexturePixels   bool                `json:"texturePixels,omitempty"`
+	EmbedTextures   bool                `json:"embedTextures,omitempty"`
+	Preview         bool                `json:"preview,omitempty"`
+	RebuildTop      bool                `json:"rebuildTop,omitempty"`
+	TopSealDistance *float64            `json:"topSealDistance,omitempty"`
+	TextureFormat   string              `json:"textureFormat,omitempty"`
+	DracoSpeed      *int                `json:"dracoSpeed,omitempty"`
+	Overwrite       bool                `json:"overwrite,omitempty"`
 }
 
 // Progress 是转换进度的快照。Total 为 0 表示尚无法估算总量。
@@ -633,7 +640,7 @@ func (m *Manager) dispatch() {
 		rec.job.Progress.Stage = "starting"
 		rec.job.Progress.Unit = "files"
 		m.running++
-		line := m.appendLocked(rec, "info", "开始执行转换任务")
+		line := m.appendLocked(rec, "info", "开始执行任务")
 		m.saveLocked()
 		m.notifyLocked(rec, "log", &line)
 		m.notifyLocked(rec, "state", nil)
@@ -730,7 +737,8 @@ func (m *Manager) execute(ctx context.Context, rec *record, control Control, can
 		rec.job.State = StateSucceeded
 		rec.job.ExitCode = &code
 		rec.job.ResumeRequired = false
-		rec.job.Progress = Progress{Stage: "done", Done: rec.job.Progress.Total, Total: rec.job.Progress.Total, Unit: "files", Source: rec.job.Progress.Source}
+		rec.job.Progress.Stage = "done"
+		rec.job.Progress.Done = rec.job.Progress.Total
 		if len(result.Report) > 0 {
 			rec.job.Report = result.Report
 		}
@@ -936,6 +944,34 @@ func normalize(spec Spec) (Spec, error) {
 	output, err := filepath.Abs(spec.Output)
 	if err != nil {
 		return Spec{}, err
+	}
+	if spec.Type == VideoFrames {
+		if !videoframes.ValidInput(input) {
+			return Spec{}, errors.New("输入必须是可读取的 MP4 文件")
+		}
+		if spec.Region != nil && !spec.Region.Valid() {
+			return Spec{}, errors.New("视频目标选区无效")
+		}
+		if spec.Overwrite {
+			return Spec{}, errors.New("视频抽帧不支持清空输出目录")
+		}
+		if filepath.Dir(output) == output {
+			return Spec{}, errors.New("输出目录不能是根目录")
+		}
+		if info, err := os.Stat(output); err == nil && !info.IsDir() {
+			return Spec{}, errors.New("输出位置必须是目录")
+		} else if err != nil && !os.IsNotExist(err) {
+			return Spec{}, err
+		}
+		spec.Input, spec.Output = input, output
+		spec.Name = strings.TrimSpace(spec.Name)
+		if spec.Name == "" {
+			spec.Name = strings.TrimSuffix(filepath.Base(input), filepath.Ext(input))
+		}
+		return spec, nil
+	}
+	if spec.Type != "" || spec.Region != nil || spec.SuperResolution {
+		return Spec{}, errors.New("任务类型或选区不适用于格式转换")
 	}
 	info, err := os.Stat(input)
 	if err != nil {

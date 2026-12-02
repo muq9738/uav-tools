@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/muq9738/uav-tools/app/internal/jobs"
@@ -42,7 +43,9 @@ type Options struct {
 	Desktop     bool
 	HTTPSAddr   string
 	// Picker 只在桌面模式下提供，用于调起系统目录选择器。
-	Picker func(ctx context.Context) (string, error)
+	Picker    func(ctx context.Context) (string, error)
+	PickVideo func(context.Context) (string, error)
+	FFmpeg    string
 	// Reveal 只在桌面模式下提供，用于在文件管理器中显示输出目录。
 	Reveal func(path string) error
 	// CheckUpdates 只在桌面打包模式下提供，触发版本检查窗口。
@@ -59,6 +62,7 @@ type runnerFeatures interface {
 type Server struct {
 	options Options
 	started time.Time
+	terraMu sync.Mutex
 }
 
 // New 构建 Server。
@@ -79,6 +83,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/config", s.handleConfig)
 	mux.HandleFunc("GET /api/doctor", s.handleDoctor)
 	mux.HandleFunc("POST /api/check-updates", s.handleCheckUpdates)
+	mux.HandleFunc("POST /api/video/pick", s.handleVideoPick)
+	mux.HandleFunc("POST /api/video/preview", s.handleVideoPreview)
 	mux.HandleFunc("POST /api/pick-directory", s.handlePickDirectory)
 	mux.HandleFunc("POST /api/jobs/{id}/reveal", s.handleReveal)
 	mux.HandleFunc("GET /api/jobs", s.handleListJobs)
@@ -149,15 +155,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleConfig(w http.ResponseWriter, _ *http.Request) {
 	payload := map[string]any{
-		"version":          s.options.Version,
-		"desktop":          s.options.Desktop,
-		"httpsAddr":        s.options.HTTPSAddr,
-		"updaterAvailable": s.options.CheckUpdates != nil,
-		"pickerAvailable":  s.options.Picker != nil,
-		"revealAvailable":  s.options.Reveal != nil,
-		"maxParallel":      s.options.MaxParallel,
-		"dataDir":          s.options.DataDir,
-		"sidecar":          s.options.Runner.Features(),
+		"version":              s.options.Version,
+		"desktop":              s.options.Desktop,
+		"httpsAddr":            s.options.HTTPSAddr,
+		"updaterAvailable":     s.options.CheckUpdates != nil,
+		"videoAvailable":       s.options.FFmpeg != "",
+		"videoPickerAvailable": s.options.PickVideo != nil,
+		"pickerAvailable":      s.options.Picker != nil,
+		"revealAvailable":      s.options.Reveal != nil,
+		"maxParallel":          s.options.MaxParallel,
+		"dataDir":              s.options.DataDir,
+		"sidecar":              s.options.Runner.Features(),
 	}
 	if s.options.UpdaterStatus != nil {
 		payload["updater"] = s.options.UpdaterStatus()
@@ -246,12 +254,19 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求体不是有效的 JSON："+err.Error())
 		return
 	}
-	job, err := s.options.Manager.Submit(request)
+	job, err := s.submit(request)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusCreated, job)
+}
+
+func (s *Server) submit(spec jobs.Spec) (jobs.Job, error) {
+	if spec.Type == jobs.VideoFrames && s.options.FFmpeg == "" {
+		return jobs.Job{}, errors.New("视频抽帧需要随包 FFmpeg")
+	}
+	return s.options.Manager.Submit(spec)
 }
 
 func (s *Server) handleListJobs(w http.ResponseWriter, _ *http.Request) {

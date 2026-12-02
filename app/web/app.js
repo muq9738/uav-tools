@@ -1,6 +1,8 @@
 // 界面逻辑：任务表格、添加弹窗、详情弹窗、简化日志与事件流。
 // 无构建依赖，桌面窗口与浏览器共用。
 
+import { setupVideoImport } from './video-import.js'
+
 const token = new URLSearchParams(location.search).get('token') || sessionStorage.getItem('token') || ''
 if (token) sessionStorage.setItem('token', token)
 
@@ -41,7 +43,7 @@ async function api(path, options = {}) {
 }
 
 const stateLabel = value => ({
-  queued: '排队中', running: '转换中', pausing: '正在暂停', paused: '已暂停',
+  queued: '排队中', running: '运行中', pausing: '正在暂停', paused: '已暂停',
   succeeded: '已完成', failed: '失败', canceled: '已取消',
 }[value] || value)
 
@@ -65,7 +67,19 @@ function percent(job) {
   return Math.min(100, Math.round((done / total) * 100))
 }
 
+const isVideo = job => job.spec.type === 'video-frames'
+
 function progressText(job) {
+  if (isVideo(job)) {
+    const { stage, done, total } = job.progress
+    if (job.state === 'pausing') return '正在保存选帧进度'
+    if (job.state === 'paused') return '已暂停，等待继续'
+    if (job.state === 'succeeded') return '已导出 ' + (job.report?.count ?? done) + ' 张照片'
+    if (stage === 'select') return '正在分析视频，已选 ' + done + ' 帧'
+    if (stage === 'super-resolution') return '正在多帧超分 ' + done + ' / ' + total + ' 张照片'
+    if (stage === 'export') return '正在导出 ' + done + ' / ' + total + ' 张照片'
+    return stateLabel(job.state)
+  }
   const { done = 0, total = 0 } = job.progress || {}
   if (job.state === 'pausing') return '等待当前文件处理完成后暂停'
   if (job.state === 'paused') {
@@ -156,7 +170,7 @@ function renderJobs() {
     name.title = job.spec.input
     const sub = document.createElement('div')
     sub.className = 'sub'
-    sub.textContent = new Date(job.createdAt).toLocaleString('zh-CN', { hour12: false })
+    sub.textContent = (isVideo(job) ? '视频抽帧' : '格式转换') + ' · ' + new Date(job.createdAt).toLocaleString('zh-CN', { hour12: false })
     nameCell.append(name, sub)
 
     const stateCell = document.createElement('td')
@@ -189,7 +203,7 @@ function renderJobs() {
     const ops = document.createElement('div')
     ops.className = 'ops'
     ops.append(...jobActions(job))
-    if (job.state === 'succeeded') {
+    if (!isVideo(job) && job.state === 'succeeded') {
       ops.append(linkButton(job.spec.preview ? '保真预览' : '预览', () => openPreview(job.id), 'preview-link'))
       if (job.spec.preview || job.report?.preview?.status === 'complete') ops.append(linkButton('轻量预览', () => openPreview(job.id, true), 'preview-link'))
     }
@@ -199,7 +213,7 @@ function renderJobs() {
         catch (error) { notify(error.message, true) }
       }))
     }
-    ops.append(linkButton('正射影像', () => openDetail(job.id, 'orthophoto'), job.report?.orthophoto?.status === 'failed' ? 'danger' : ''))
+    if (!isVideo(job)) ops.append(linkButton('正射影像', () => openDetail(job.id, 'orthophoto'), job.report?.orthophoto?.status === 'failed' ? 'danger' : ''))
     ops.append(linkButton('详情', () => openDetail(job.id)))
     opsCell.append(ops)
 
@@ -212,8 +226,8 @@ function renderJobs() {
   }))
   $('#empty').hidden = filtered.length > 0
   const searching = query.length > 0
-  $('#empty-title').textContent = searching ? '没有匹配的任务' : '还没有转换任务'
-  $('#empty-description').textContent = searching ? '换个关键词试试' : '选择 OSGB 数据，开始转换'
+  $('#empty-title').textContent = searching ? '没有匹配的任务' : '还没有任务'
+  $('#empty-description').textContent = searching ? '换个关键词试试' : '从左侧工具创建任务'
   $('#empty-add').hidden = searching
 }
 
@@ -243,7 +257,7 @@ function jobActions(job) {
   }
   if (['queued', 'running', 'pausing', 'paused'].includes(job.state)) {
     buttons.push(linkButton('取消', async () => {
-      if (confirm('取消这个任务？取消后将无法继续转换。')) await changeJob(job, 'cancel')
+      if (confirm('取消这个任务？取消后将无法继续。')) await changeJob(job, 'cancel')
     }, 'danger'))
   }
   for (const button of buttons) button.disabled = state.pending.has(job.id)
@@ -259,7 +273,7 @@ async function changeJob(job, action) {
     const updated = await api(`/api/jobs/${job.id}/${action}`, { method: 'POST' })
     applyJob(updated)
     notify(action === 'pause' ? (updated.state === 'paused' ? '任务已暂停' : updated.state === 'pausing' ? '已请求暂停，正在等待当前文件处理完成' : `任务${stateLabel(updated.state)}`)
-      : action === 'resume' ? '任务已继续，正在排队转换' : '已请求取消任务')
+      : action === 'resume' ? '任务已继续，正在排队' : '已请求取消任务')
   } catch (error) { notify(error.message, true) }
   finally {
     state.pending.delete(job.id)
@@ -310,6 +324,12 @@ window.addEventListener('message', event => {
 })
 
 // ---------- 添加任务 ----------
+
+setupVideoImport({ api, onSubmit(job) {
+  applyJob(job)
+  openDetail(job.id)
+  notify('视频抽帧任务已加入队列')
+} })
 
 function openNewJob() {
   $('#form-message').textContent = ''
@@ -430,6 +450,7 @@ function orthophotoDetails(job) {
 }
 
 function renderDetail(job) {
+  $('#detail-kind').textContent = isVideo(job) ? '视频抽帧' : '格式转换'
   if (state.detailView === 'orthophoto') {
     $('#detail-title').textContent = `正射影像 · ${taskName(job)}`
     $('#detail-body').replaceChildren(orthophotoDetails(job))
@@ -451,7 +472,7 @@ function renderDetail(job) {
   time.textContent = elapsed(job)
   status.append(badge, time)
   status.append(...jobActions(job))
-  if (job.state === 'succeeded') {
+  if (!isVideo(job) && job.state === 'succeeded') {
     status.append(linkButton(job.spec.preview ? '保真预览' : '预览模型', () => openPreview(job.id)))
     if (job.spec.preview || job.report?.preview?.status === 'complete') status.append(linkButton('轻量预览', () => openPreview(job.id, true)))
   }
@@ -497,7 +518,14 @@ function renderDetail(job) {
     container.append(error)
   }
 
-  if (job.state === 'succeeded' && job.report) container.append(reportGrid(job.report))
+  if (job.state === 'succeeded' && job.report) {
+    const r = job.report
+    container.append(isVideo(job) ? detailFields([
+      ['导出照片', r.count + ' 张'], ['每张尺寸', r.width + ' × ' + r.height], ['带定位', r.positioned + ' 张'],
+      ...(r.superResolution ? [['多帧超分', `${r.fused || 0} / ${r.count} 张使用了邻帧信息`]] : []),
+      ['按目标选区评分', r.tracked + ' 张'], ['高程相对起飞点', r.relative + ' 张'],
+    ]) : reportGrid(r))
+  }
   container.append(logSection(job))
   renderLog()
 }
@@ -786,6 +814,9 @@ async function bootstrap() {
   }
   try {
     state.config = await api('/api/config')
+    $('#open-video').disabled = !state.config.videoAvailable
+    $('#open-video').title = state.config.videoAvailable ? '' : '缺少随包 FFmpeg'
+    $('#video-pick').hidden = !(state.config.videoPickerAvailable && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname))
     if (state.config.version && $('#app-version')) {
       $('#app-version').textContent = 'v' + state.config.version
     }

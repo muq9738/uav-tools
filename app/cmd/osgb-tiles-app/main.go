@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -34,7 +35,7 @@ import (
 const defaultCompatHTTPSAddr = "0.0.0.0:42225"
 
 // version 由构建参数覆盖。
-var version = "0.6.18"
+var version = "0.6.19"
 
 func appVersion() string {
 	if v := strings.TrimSpace(mygo.App.Version()); v != "" && v != "0.0.0" {
@@ -148,6 +149,14 @@ func run() error {
 		}
 		*dataDir = def
 	}
+	ffmpegName := "ffmpeg"
+	if runtime.GOOS == "windows" {
+		ffmpegName += ".exe"
+	}
+	ff := filepath.Join(filepath.Dir(features.Path), ffmpegName)
+	if st, err := os.Stat(ff); err == nil && st.Mode().IsRegular() {
+		converter.FFmpeg = ff
+	}
 	manager, err := jobs.New(jobs.Config{DataDir: *dataDir, MaxParallel: *maxParallel, Runner: converter})
 	if err != nil {
 		return err
@@ -206,6 +215,7 @@ func run() error {
 	}
 	options := api.Options{
 		Manager:       manager,
+		FFmpeg:        converter.FFmpeg,
 		Runner:        converter,
 		Web:           web.Files,
 		Version:       currentVersion,
@@ -219,6 +229,7 @@ func run() error {
 	}
 	if picker != nil {
 		options.Picker = picker.Pick
+		options.PickVideo = picker.PickVideo
 		options.Reveal = func(path string) error { return mygo.Shell.OpenPath(path) }
 	}
 	server, err := api.New(options)
