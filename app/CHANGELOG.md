@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.6.18
+
+- Eliminated multi-threaded global locale lock contention and string allocations in Draco compression and coverage verification by replacing `std::ostringstream` / `std::multiset<std::string>` with compact integer quantized keys and canonical face tuples.
+- Replaced O(M^3) MaxRects atlas packing in `--rebuild-top` with bounded Skyline Bottom-Left packing, parallelized BVH texture baking with near-first traversal, and removed quadratic seed lookups and heap churn during top-level chart extraction and QEM simplification.
+- Parallelized per-file tileset manifest writing and batched checkpoint ledger (`state.json`) flushes outside the entry write path while preserving crash-consistency and resume verification.
+- Reused per-worker PROJ contexts across orthophoto strip decodes to eliminate SQLite lock contention and added a direct pixel-sampling fast path for uncompressed 8-bit RGB/RGBA/BGR/BGRA textures.
+
 ## 0.6.17
 
 - Export orthophotos at 2 cm per pixel for surveys up to 300 m across and 5 cm for larger surveys. Override the grid spacing with `--ortho-resolution` (0.005 to 1.0 metres per pixel).

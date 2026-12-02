@@ -238,37 +238,88 @@ void toPixels(RasterMesh& mesh,const osg::BoundingBoxd& extent,double subResolut
 }
 
 void draw(Strip& strip,const RasterMesh& mesh,const Face& face,int first,int end) {
-    const auto& p=mesh.positions.at(face.a); const auto& q=mesh.positions.at(face.b); const auto& r=mesh.positions.at(face.c);
-    double dx=q.x()-p.x(),dy=q.y()-p.y(),ex=r.x()-p.x(),ey=r.y()-p.y();
-    double area=dx*ey-dy*ex;
+    const auto& p=mesh.positions[face.a]; const auto& q=mesh.positions[face.b]; const auto& r=mesh.positions[face.c];
+    const double minY=std::min({p.y(),q.y(),r.y()}), maxY=std::max({p.y(),q.y(),r.y()});
+    if (maxY<first || minY>=end) return;
+    const double minX=std::min({p.x(),q.x(),r.x()}), maxX=std::max({p.x(),q.x(),r.x()});
+    if (maxX<0 || minX>=strip.width) return;
+    const double dx=q.x()-p.x(),dy=q.y()-p.y(),ex=r.x()-p.x(),ey=r.y()-p.y();
+    const double area=dx*ey-dy*ex;
     if (area==0 || (area>0 && mesh.cull)) return;
-    int left=std::max(0,int(std::floor(std::min({p.x(),q.x(),r.x()}))));
-    int right=std::min(strip.width-1,int(std::ceil(std::max({p.x(),q.x(),r.x()}))));
-    int top=std::max(first,int(std::floor(std::min({p.y(),q.y(),r.y()}))));
-    int bottom=std::min(end-1,int(std::ceil(std::max({p.y(),q.y(),r.y()}))));
+    const int left=std::max(0,int(std::floor(minX)));
+    const int right=std::min(strip.width-1,int(std::ceil(maxX)));
+    const int top=std::max(first,int(std::floor(minY)));
+    const int bottom=std::min(end-1,int(std::ceil(maxY)));
     if (top>bottom || left>right) return;
+    const double invArea=1.0/area;
     osg::Vec4d white(1,1,1,1);
-    auto ca=mesh.colors.get(face.a,face.primitive,white), cb=mesh.colors.get(face.b,face.primitive,white), cc=mesh.colors.get(face.c,face.primitive,white);
-    auto ua=mesh.uv.get(face.a,face.primitive,{}), ub=mesh.uv.get(face.b,face.primitive,{}), uc=mesh.uv.get(face.c,face.primitive,{});
-    for (int y=top;y<=bottom;++y) for (int x=left;x<=right;++x) {
-        double rx=x+.5-p.x(),ry=y+.5-p.y();
-        double v=(rx*ey-ry*ex)/area,w=(dx*ry-dy*rx)/area,u=1-v-w;
-        if (std::min({u,v,w}) < -1e-10) continue;
-        auto i=std::size_t(y-strip.first)*strip.width+x;
-        double z=u*p.z()+v*q.z()+w*r.z();
-        if (z<=strip.depth[i]) continue;
-        auto color=ca*u+cb*v+cc*w;
-        if (mesh.texture) {
-            auto uv=ua*u+ub*v+uc*w;
-            auto texel=sampleSourceTexture(*mesh.texture,uv.x(),uv.y());
-            for (int k=0;k<4;++k) color[k]*=texel[k];
+    const auto ca=mesh.colors.get(face.a,face.primitive,white), cb=mesh.colors.get(face.b,face.primitive,white), cc=mesh.colors.get(face.c,face.primitive,white);
+    const auto ua=mesh.uv.get(face.a,face.primitive,{}), ub=mesh.uv.get(face.b,face.primitive,{}), uc=mesh.uv.get(face.c,face.primitive,{});
+    // Hoist texture layout outside the per-pixel inner loop.
+    const unsigned char* texBase=nullptr;
+    std::size_t texRowStep=0,texChannels=0;
+    int texW=0,texH=0;
+    bool texFast=false,texBgr=false;
+    osg::Texture::WrapMode wrapS=osg::Texture::CLAMP_TO_EDGE,wrapT=osg::Texture::CLAMP_TO_EDGE;
+    if (mesh.texture) {
+        const auto& img=*mesh.texture->getImage(0);
+        const auto fmt=img.getPixelFormat();
+        if (!img.isCompressed() && img.getDataType()==GL_UNSIGNED_BYTE && img.data() &&
+            (fmt==GL_RGB || fmt==GL_RGBA || fmt==GL_BGR || fmt==GL_BGRA)) {
+            texFast=true;
+            texBase=img.data();
+            texRowStep=static_cast<std::size_t>(img.getRowStepInBytes());
+            texChannels=(fmt==GL_RGBA || fmt==GL_BGRA) ? 4U : 3U;
+            texBgr=(fmt==GL_BGR || fmt==GL_BGRA);
+            texW=img.s();texH=img.t();
+            wrapS=mesh.texture->getWrap(osg::Texture::WRAP_S);
+            wrapT=mesh.texture->getWrap(osg::Texture::WRAP_T);
         }
-        if (mesh.tinted) for (int k=0;k<4;++k) color[k]*=mesh.diffuse[k];
-        if (mesh.alphaTest && (color.a()<mesh.alphaReference || (mesh.strictAlpha && color.a()==mesh.alphaReference))) continue;
-        if (!mesh.blend || mesh.alphaTest) color.a()=1;
-        if (color.a()<=0) continue;
-        strip.depth[i]=z;
-        for (int k=0;k<4;++k) strip.rgba[i*4+k]=static_cast<unsigned char>(std::lround(std::clamp(color[k],0.,1.)*255));
+    }
+    auto sampleFast=[&](double u,double v) {
+        auto axis=[](double coord,int size,osg::Texture::WrapMode mode) {
+            if (mode==osg::Texture::REPEAT) coord-=std::floor(coord);
+            else if (mode==osg::Texture::MIRROR) { coord-=2*std::floor(coord/2); coord=std::min(coord,2-coord); }
+            else coord=std::clamp(coord,0.,1.);
+            double pos=coord*size-.5;
+            int idx=static_cast<int>(std::floor(pos));
+            auto wrapIdx=[&](int j) { return mode==osg::Texture::REPEAT ? (j+size)%size : std::clamp(j,0,size-1); };
+            struct Sample { int a,b; double t; };
+            return Sample{wrapIdx(idx),wrapIdx(idx+1),pos-idx};
+        };
+        auto sx=axis(u,texW,wrapS);
+        auto sy=axis(v,texH,wrapT);
+        constexpr double inv255=1.0/255.0;
+        auto px=[&](int ix,int iy) {
+            const unsigned char* ptr=texBase+static_cast<std::size_t>(iy)*texRowStep+static_cast<std::size_t>(ix)*texChannels;
+            return osg::Vec4d((texBgr?ptr[2]:ptr[0])*inv255,ptr[1]*inv255,(texBgr?ptr[0]:ptr[2])*inv255,texChannels==4 ? ptr[3]*inv255 : 1.0);
+        };
+        return (px(sx.a,sy.a)*(1-sx.t)+px(sx.b,sy.a)*sx.t)*(1-sy.t)+
+               (px(sx.a,sy.b)*(1-sx.t)+px(sx.b,sy.b)*sx.t)*sy.t;
+    };
+    for (int y=top;y<=bottom;++y) {
+        const double ry=y+.5-p.y();
+        const std::size_t rowBase=std::size_t(y-strip.first)*strip.width;
+        for (int x=left;x<=right;++x) {
+            const double rx=x+.5-p.x();
+            const double v=(rx*ey-ry*ex)*invArea, w=(dx*ry-dy*rx)*invArea, u=1-v-w;
+            if (u < -1e-10 || v < -1e-10 || w < -1e-10) continue;
+            const std::size_t i=rowBase+x;
+            const double z=u*p.z()+v*q.z()+w*r.z();
+            if (z<=strip.depth[i]) continue;
+            auto color=ca*u+cb*v+cc*w;
+            if (mesh.texture) {
+                const auto uv=ua*u+ub*v+uc*w;
+                const auto texel=texFast ? sampleFast(uv.x(),uv.y()) : sampleSourceTexture(*mesh.texture,uv.x(),uv.y());
+                for (int k=0;k<4;++k) color[k]*=texel[k];
+            }
+            if (mesh.tinted) for (int k=0;k<4;++k) color[k]*=mesh.diffuse[k];
+            if (mesh.alphaTest && (color.a()<mesh.alphaReference || (mesh.strictAlpha && color.a()==mesh.alphaReference))) continue;
+            if (!mesh.blend || mesh.alphaTest) color.a()=1;
+            if (color.a()<=0) continue;
+            strip.depth[i]=z;
+            for (int k=0;k<4;++k) strip.rgba[i*4+k]=static_cast<unsigned char>(std::lround(std::clamp(color[k],0.,1.)*255));
+        }
     }
 }
 
@@ -343,16 +394,27 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
     auto cacheLeft=initialCacheBudget;
     std::vector<Source> sources(leafItems.size());
     const std::size_t scanWorkers=std::min<std::size_t>(std::max(1U,options.threads),std::max<std::size_t>(1,leafItems.size()));
+    const std::size_t decodeWorkers=std::max<std::size_t>(1,options.threads);
+    const std::size_t poolSize=std::max(scanWorkers,decodeWorkers);
+    // Pre-build per-worker PROJ contexts once sequentially to avoid SQLite lock contention
+    // across every strip/batch decode.
+    struct WorkerProj { SpatialReference spatial; LocalProjection proj; };
+    std::vector<std::unique_ptr<WorkerProj>> workerProjs;
+    workerProjs.reserve(poolSize);
+    for (std::size_t w=0;w<poolSize;++w) {
+        workerProjs.push_back(std::unique_ptr<WorkerProj>(new WorkerProj{
+            spatial.clone(), targetEpsg.empty() ? LocalProjection() : fromEcef(targetEpsg.c_str())
+        }));
+    }
     std::mutex cacheMutex;
     std::atomic<std::size_t> nextLeaf{0};
     std::atomic<bool> stopScan{false};
     std::exception_ptr scanError;
     std::mutex errorMutex;
-    auto scanWorker=[&] {
+    auto scanWorker=[&](std::size_t workerId) {
         try {
-            auto localSpatial=spatial.clone();
-            LocalProjection localProj;
-            if (!targetEpsg.empty()) localProj=fromEcef(targetEpsg.c_str());
+            auto& localSpatial=workerProjs[workerId]->spatial;
+            auto* localProj=workerProjs[workerId]->proj.get();
             for (;;) {
                 if (stopScan.load(std::memory_order_relaxed)) return;
                 auto i=nextLeaf.fetch_add(1,std::memory_order_relaxed);
@@ -371,12 +433,12 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
                 if (fits) source.cached.reserve(meshes.size());
                 for (const auto& mesh:meshes) {
                     if (fits) {
-                        source.cached.push_back(prepare(mesh,localSpatial,localProj.get(),true));
+                        source.cached.push_back(prepare(mesh,localSpatial,localProj,true));
                         for (const auto& p:source.cached.back().positions) source.bounds.expandBy(p);
                     } else {
                         auto array=mesh.geometry->getVertexArray();
                         for (unsigned v=0;v<array->getNumElements();++v)
-                            source.bounds.expandBy(rasterVertex(mesh,*array,v,localSpatial,localProj.get()));
+                            source.bounds.expandBy(rasterVertex(mesh,*array,v,localSpatial,localProj));
                     }
                 }
                 sources[i]=std::move(source);
@@ -387,10 +449,10 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
             if (!scanError) scanError=std::current_exception();
         }
     };
-    if (scanWorkers<=1) scanWorker();
+    if (scanWorkers<=1) scanWorker(0);
     else {
         std::vector<std::future<void>> jobs;jobs.reserve(scanWorkers);
-        for (std::size_t w=0;w<scanWorkers;++w) jobs.push_back(std::async(std::launch::async,scanWorker));
+        for (std::size_t w=0;w<scanWorkers;++w) jobs.push_back(std::async(std::launch::async,scanWorker,w));
         for (auto& job:jobs) job.get();
     }
     if (scanError) std::rethrow_exception(scanError);
@@ -405,8 +467,7 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
     const auto bytesPerOutputRow=std::uint64_t(subWidth)*ssaaFactor*(sizeof(double)+4);
     const int band=static_cast<int>(std::clamp<std::uint64_t>(stripBudget/std::max<std::uint64_t>(1,bytesPerOutputRow),1,1024));
     fs::create_directories((options.output/orthoTiffPath).parent_path());
-    const std::size_t decodeWorkers=std::max<std::size_t>(1,options.threads);
-    const std::size_t uncachedBatchLimit=std::clamp<std::size_t>(decodeWorkers,1,16);
+    const std::size_t uncachedBatchLimit=std::clamp<std::size_t>(decodeWorkers*2,1,32);
     Bytes resolvedRow(std::size_t(width)*4);
     writeOrthophotoTiff(options.output/orthoTiffPath,width,height,extent.xMin(),extent.yMax(),resolution,epsg,[&](const auto& writeRow) {
         for (int first=0;first<height;) {
@@ -425,13 +486,12 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
                 batch.clear();
                 std::vector<std::vector<RasterMesh>> decoded(pendingUncached.size());
                 if (pendingUncached.size()==1 || decodeWorkers<=1) {
-                    auto localSpatial=spatial.clone();
-                    LocalProjection localProj;
-                    if (!targetEpsg.empty()) localProj=fromEcef(targetEpsg.c_str());
+                    auto& localSpatial=workerProjs[0]->spatial;
+                    auto* localProj=workerProjs[0]->proj.get();
                     for (std::size_t k=0;k<pendingUncached.size();++k) {
                         if (options.checkCancelled) options.checkCancelled();
                         for (const auto& input:read(*pendingUncached[k]->record,pendingUncached[k]->uri)) {
-                            auto mesh=prepare(input,localSpatial,localProj.get(),true);
+                            auto mesh=prepare(input,localSpatial,localProj,true);
                             toPixels(mesh,extent,subResolution);
                             decoded[k].push_back(std::move(mesh));
                         }
@@ -442,18 +502,17 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
                     std::exception_ptr decodeError;
                     std::mutex decodeErrMutex;
                     const std::size_t wCount=std::min(decodeWorkers,pendingUncached.size());
-                    auto decodeWorker=[&] {
+                    auto decodeWorker=[&](std::size_t workerId) {
                         try {
-                            auto localSpatial=spatial.clone();
-                            LocalProjection localProj;
-                            if (!targetEpsg.empty()) localProj=fromEcef(targetEpsg.c_str());
+                            auto& localSpatial=workerProjs[workerId]->spatial;
+                            auto* localProj=workerProjs[workerId]->proj.get();
                             for (;;) {
                                 if (stopDecode.load(std::memory_order_relaxed)) return;
                                 auto k=nextIdx.fetch_add(1,std::memory_order_relaxed);
                                 if (k>=pendingUncached.size()) return;
                                 if (options.checkCancelled) options.checkCancelled();
                                 for (const auto& input:read(*pendingUncached[k]->record,pendingUncached[k]->uri)) {
-                                    auto mesh=prepare(input,localSpatial,localProj.get(),true);
+                                    auto mesh=prepare(input,localSpatial,localProj,true);
                                     toPixels(mesh,extent,subResolution);
                                     decoded[k].push_back(std::move(mesh));
                                 }
@@ -465,7 +524,7 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
                         }
                     };
                     std::vector<std::future<void>> jobs;jobs.reserve(wCount);
-                    for (std::size_t w=0;w<wCount;++w) jobs.push_back(std::async(std::launch::async,decodeWorker));
+                    for (std::size_t w=0;w<wCount;++w) jobs.push_back(std::async(std::launch::async,decodeWorker,w));
                     for (auto& job:jobs) job.get();
                     if (decodeError) std::rethrow_exception(decodeError);
                 }

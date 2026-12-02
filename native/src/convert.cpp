@@ -974,7 +974,7 @@ Json convert(const Options& requested) {
                             {"matrix",std::vector<double>(ref.matrix.ptr(),ref.matrix.ptr()+16)}});
                         saved={{"complete",false},{"prepared",{{"record",record},{"json",pending.json},
                             {"bounds",savedBounds(pending.bounds)},{"error",pending.error},{"external",references},{"dependencies",dependencies}}}};
-                        resume->checkpoint.save(key,saved,recordAssets(record,false));
+                        resume->checkpoint.save(key,saved,recordAssets(record,false),false);
                         if(options.event) options.event({{"type","file-complete"}});
                     }
                     PreparedNode preparedNode{file,manifest,std::move(pending),std::move(saved),std::move(record)};
@@ -1013,10 +1013,17 @@ Json convert(const Options& requested) {
         std::vector<std::future<void>> pool;pool.reserve(options.threads);
         for(unsigned i=0;i<options.threads;++i) pool.push_back(std::async(std::launch::async,worker));
         for(auto& job:pool) job.get();
+        if(resume) resume->checkpoint.flushLedger();
         if(failure) std::rethrow_exception(failure);
         if(pauseHit) throw PauseRequested{};
         if(options.checkCancelled) options.checkCancelled();
         if(resume) resume->check();
+        struct ManifestTask {
+            std::string key;fs::path manifest;Json tile;bool writeManifest=false;
+            bool saveCheckpoint=false;Json saved;std::vector<std::string> assets;
+        };
+        std::vector<ManifestTask> manifestTasks;
+        manifestTasks.reserve(prepared.size());
         std::map<std::string,FileResult> assembled;std::set<fs::path> active;
         auto assemble=[&](auto&& self,const fs::path& file,const osg::Matrixd& matrix)->FileResult {
             if(options.checkCancelled) options.checkCancelled();
@@ -1038,7 +1045,7 @@ Json convert(const Options& requested) {
             if(!node.pending.bounds.valid()) {
                 if(resume && !node.saved.value("complete",false)) {
                     node.saved["complete"]=true;node.saved["empty"]=true;
-                    resume->checkpoint.save(key,node.saved,{});
+                    manifestTasks.push_back({key,node.manifest,Json(),false,true,std::move(node.saved),{}});
                 }
                 FileResult result{node.manifest,{},0,Json(),true};assembled[key]=result;active.erase(canonical);
                 if(options.checkCancelled) options.checkCancelled();
@@ -1062,8 +1069,12 @@ Json convert(const Options& requested) {
             if(resume && node.saved.at("complete").get<bool>()) {
                 if(Json::parse(readBytes(node.manifest))!=tile) throw std::runtime_error("检查点引用子树与已完成清单不一致");
             } else {
-                atomicJson(node.manifest,tile);
-                if(resume) {node.saved["complete"]=true;resume->checkpoint.save(key,node.saved,recordAssets(node.record,true));}
+                ManifestTask mt;mt.key=key;mt.manifest=node.manifest;mt.tile=std::move(tile);mt.writeManifest=true;
+                if(resume) {
+                    node.saved["complete"]=true;
+                    mt.saveCheckpoint=true;mt.saved=std::move(node.saved);mt.assets=recordAssets(node.record,true);
+                }
+                manifestTasks.push_back(std::move(mt));
             }
             records.push_back(std::move(node.record));
             FileResult result{node.manifest,node.pending.bounds,tileError,std::move(node.pending.json),false};
@@ -1076,6 +1087,45 @@ Json convert(const Options& requested) {
         for(const auto& entry:entrypoints) {
             auto result=assemble(assemble,entry,osg::Matrixd::identity());
             if(!result.empty) {bounds.expandBy(result.bounds);error=std::max(error,result.error);children.push_back(result.root);}
+        }
+        if(!manifestTasks.empty()) {
+            const unsigned writeWorkers=std::min<unsigned>(options.threads,static_cast<unsigned>(manifestTasks.size()));
+            std::atomic<std::size_t> nextTask{0};
+            std::atomic<bool> stopWrite{false};
+            bool writePause=false;
+            std::exception_ptr writeError;
+            std::mutex writeErrMutex;
+            auto runWrite=[&] {
+                try {
+                    for(;;) {
+                        if(stopWrite.load(std::memory_order_relaxed)) return;
+                        auto i=nextTask.fetch_add(1,std::memory_order_relaxed);
+                        if(i>=manifestTasks.size()) return;
+                        if(options.checkCancelled) options.checkCancelled();
+                        if(resume) resume->check();
+                        auto& mt=manifestTasks[i];
+                        if(mt.writeManifest) atomicJson(mt.manifest,mt.tile);
+                        if(mt.saveCheckpoint && resume) resume->checkpoint.save(mt.key,std::move(mt.saved),mt.assets,false);
+                    }
+                } catch(const PauseRequested&) {
+                    stopWrite.store(true,std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lock(writeErrMutex);
+                    writePause=true;
+                } catch(...) {
+                    stopWrite.store(true,std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lock(writeErrMutex);
+                    if(!writeError) writeError=std::current_exception();
+                }
+            };
+            if(writeWorkers<=1) runWrite();
+            else {
+                std::vector<std::future<void>> writePool;writePool.reserve(writeWorkers);
+                for(unsigned w=0;w<writeWorkers;++w) writePool.push_back(std::async(std::launch::async,runWrite));
+                for(auto& job:writePool) job.get();
+            }
+            if(resume) resume->checkpoint.flushLedger();
+            if(writeError) std::rethrow_exception(writeError);
+            if(writePause) throw PauseRequested{};
         }
     }
     if(options.checkCancelled) options.checkCancelled();
@@ -1312,12 +1362,13 @@ Json convert(const Options& requested) {
     return report;
     } catch(const PauseRequested&) {
         if(options.checkCancelled) options.checkCancelled();
+        if(checkpoint) checkpoint->flushLedger();
         verifyCurrentInputs();
         fs::remove_all(options.output/"orthophoto");
         fs::remove(options.output/"tileset.json");fs::remove(options.output/"conversion-report.json");
         fs::remove_all(topStaging);fs::remove_all(previewStaging);fs::remove_all(options.output/"preview");
         for(auto it=derivedAssets.begin();it!=derivedAssets.end();++it) fs::remove(options.output/fs::u8path(it.key()));
-        checkpoint->verifyAssets();auto completed=checkpoint->filesCompleted();
+        checkpoint->verifyAssets(false,Json::object(),std::min(requestedThreads,hardwareThreads));auto completed=checkpoint->filesCompleted();
         Json report={{"status","paused"},{"checkpointDir",checkpoint->directory().u8string()},{"filesCompleted",completed},
                      {"filesReused",resume->reused.size()},{"converter",capabilities()}};
         emit({{"type","progress"},{"stage","paused"},{"done",completed},{"total",0},{"unit","files"}});

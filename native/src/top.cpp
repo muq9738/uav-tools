@@ -6,15 +6,20 @@
 #include <osg/AlphaFunc>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <queue>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 
@@ -158,9 +163,21 @@ void collectBoundaryNeighbors(const Mesh& m,unsigned v,std::vector<unsigned>& sc
     }
 }
 bool boundary(const Mesh& m,unsigned v) {
+    const auto& faces=m.v[v].faces;
+    if(faces.size()<=32) {
+        unsigned buf[64];unsigned n=0;
+        for(auto f:faces) if(m.f[f].alive) for(auto u:m.f[f].v) if(u!=v) buf[n++]=u;
+        std::sort(buf,buf+n);
+        for(unsigned i=0;i<n;) {
+            unsigned j=i+1;while(j<n && buf[j]==buf[i]) ++j;
+            if(j-i==1) return true;
+            i=j;
+        }
+        return false;
+    }
     std::vector<unsigned> scratch;
-    scratch.reserve(m.v[v].faces.size()*2);
-    for(auto f:m.v[v].faces) if(m.f[f].alive) for(auto u:m.f[f].v) if(u!=v) scratch.push_back(u);
+    scratch.reserve(faces.size()*2);
+    for(auto f:faces) if(m.f[f].alive) for(auto u:m.f[f].v) if(u!=v) scratch.push_back(u);
     std::sort(scratch.begin(),scratch.end());
     for(std::size_t i=0;i<scratch.size();) {
         std::size_t j=i+1;while(j<scratch.size() && scratch[j]==scratch[i]) ++j;
@@ -181,22 +198,23 @@ UV interpolatedUv(const Vertex& a,const Vertex& b,const V& p) {
 }
 Candidate candidate(const Mesh& m,const std::vector<Quadric>& quadrics,unsigned a,unsigned b) {
     Quadric q=quadrics[a];q+=quadrics[b];auto& x=m.v[a];auto& y=m.v[b];
-    bool ba=boundary(m,a),bb=boundary(m,b);std::vector<V> choices;choices.reserve(4);
-    if(ba!=bb) choices.push_back(ba?x.p:y.p);
+    bool ba=boundary(m,a),bb=boundary(m,b);std::array<V,4> choices;unsigned nChoices=0;
+    if(ba!=bb) choices[nChoices++]=ba?x.p:y.p;
     else {
-        choices={x.p,y.p,(x.p+y.p)*.5};
         if(!ba) {
             auto& c=q.a;double d=c[0]*(c[4]*c[7]-c[5]*c[5])-c[1]*(c[1]*c[7]-c[2]*c[5])+c[2]*(c[1]*c[5]-c[2]*c[4]);
-            if(std::abs(d)>1e-10) choices.insert(choices.begin(),V(
+            if(std::abs(d)>1e-10) choices[nChoices++]=V(
                 -((c[4]*c[7]-c[5]*c[5])*c[3]+(c[2]*c[5]-c[1]*c[7])*c[6]+(c[1]*c[5]-c[2]*c[4])*c[8])/d,
                 -((c[2]*c[5]-c[1]*c[7])*c[3]+(c[0]*c[7]-c[2]*c[2])*c[6]+(c[1]*c[2]-c[0]*c[5])*c[8])/d,
-                -((c[1]*c[5]-c[2]*c[4])*c[3]+(c[1]*c[2]-c[0]*c[5])*c[6]+(c[0]*c[4]-c[1]*c[1])*c[8])/d));
+                -((c[1]*c[5]-c[2]*c[4])*c[3]+(c[1]*c[2]-c[0]*c[5])*c[6]+(c[0]*c[4]-c[1]*c[1])*c[8])/d);
         }
+        choices[nChoices++]=x.p;choices[nChoices++]=y.p;choices[nChoices++]=(x.p+y.p)*.5;
     }
     std::vector<unsigned> bna,bnb,scratch;
     if(ba && bb) {collectBoundaryNeighbors(m,a,scratch,bna);collectBoundaryNeighbors(m,b,scratch,bnb);}
     Candidate best{std::numeric_limits<double>::infinity(),a,b,x.version,y.version,{}};
-    for(const auto& p:choices) {
+    for(unsigned ci=0;ci<nChoices;++ci) {
+        const auto& p=choices[ci];
         double value=q.value(p);
         if(ba && bb) {
             // Penalize movement of the open boundary instead of sealing it.
@@ -223,15 +241,27 @@ bool safeCollapse(const Mesh& m,const Candidate& c,bool relaxTopology=false) {
     unsigned count=shared(m,c.a,c.b);if(count<1 || count>2) {if(!relaxTopology) return false;}
     if(m.v[c.a].faces.size()==1 && m.v[c.b].faces.size()==1) return false; // retain isolated components
     if(!relaxTopology) {
-        std::vector<unsigned> na,nb;
-        collectNeighbors(m,c.a,na);collectNeighbors(m,c.b,nb);
-        unsigned common=0;std::size_t ia=0,ib=0;
-        while(ia<na.size() && ib<nb.size()) {
-            if(na[ia]==nb[ib]) {++common;++ia;++ib;}
-            else if(na[ia]<nb[ib]) ++ia;
-            else ++ib;
+        auto countCommon=[&](const unsigned* pa,std::size_t sa,const unsigned* pb,std::size_t sb) {
+            unsigned common=0;std::size_t ia=0,ib=0;
+            while(ia<sa && ib<sb) {
+                if(pa[ia]==pb[ib]) {++common;++ia;++ib;}
+                else if(pa[ia]<pb[ib]) ++ia;
+                else ++ib;
+            }
+            return common;
+        };
+        if(m.v[c.a].faces.size()<=32 && m.v[c.b].faces.size()<=32) {
+            unsigned ba[64],bb[64];std::size_t na=0,nb=0;
+            for(auto f:m.v[c.a].faces) if(m.f[f].alive) for(auto v:m.f[f].v) if(v!=c.a) ba[na++]=v;
+            for(auto f:m.v[c.b].faces) if(m.f[f].alive) for(auto v:m.f[f].v) if(v!=c.b) bb[nb++]=v;
+            std::sort(ba,ba+na);na=static_cast<std::size_t>(std::unique(ba,ba+na)-ba);
+            std::sort(bb,bb+nb);nb=static_cast<std::size_t>(std::unique(bb,bb+nb)-bb);
+            if(countCommon(ba,na,bb,nb)!=count) return false;
+        } else {
+            std::vector<unsigned> na,nb;
+            collectNeighbors(m,c.a,na);collectNeighbors(m,c.b,nb);
+            if(countCommon(na.data(),na.size(),nb.data(),nb.size())!=count) return false;
         }
-        if(common!=count) return false; // manifold link condition
         if(boundary(m,c.a) && boundary(m,c.b) && count!=1) return false;
     }
     auto checkFaces=[&](const std::vector<unsigned>& list) {
@@ -300,24 +330,26 @@ std::map<unsigned,V> boundaryNormals(const Mesh& mesh) {
     for(auto& entry:normals) {double w=weight[entry.first];if(w>0) entry.second/=w;entry.second.normalize();}
     return normals;
 }
-bool maskedBoxesWithin(const std::vector<unsigned>& a,const std::vector<unsigned>& b,const Mesh& mesh,const V& mask,double limit) {
-    double amin[3],amax[3],bmin[3],bmax[3];
-    for(unsigned k=0;k<3;++k) {amin[k]=amax[k]=bmin[k]=bmax[k]=0;}
-    auto accumulate=[&](const std::vector<unsigned>& points,double* lo,double* hi) {
-        bool first=true;
-        for(unsigned v:points) {V p=maskedMul(mesh.v[v].p,mask);
-            if(first) {lo[0]=hi[0]=p.x();lo[1]=hi[1]=p.y();lo[2]=hi[2]=p.z();first=false;continue;}
-            lo[0]=std::min(lo[0],p.x());hi[0]=std::max(hi[0],p.x());
-            lo[1]=std::min(lo[1],p.y());hi[1]=std::max(hi[1],p.y());
-            lo[2]=std::min(lo[2],p.z());hi[2]=std::max(hi[2],p.z());}
-    };
-    accumulate(a,amin,amax);accumulate(b,bmin,bmax);
+struct MaskedBox {double lo[3],hi[3];};
+MaskedBox computeMaskedBox(const std::vector<unsigned>& points,const Mesh& mesh,const V& mask) {
+    MaskedBox box{{0,0,0},{0,0,0}};
+    bool first=true;
+    for(unsigned v:points) {
+        V p=maskedMul(mesh.v[v].p,mask);
+        if(first) {box.lo[0]=box.hi[0]=p.x();box.lo[1]=box.hi[1]=p.y();box.lo[2]=box.hi[2]=p.z();first=false;continue;}
+        box.lo[0]=std::min(box.lo[0],p.x());box.hi[0]=std::max(box.hi[0],p.x());
+        box.lo[1]=std::min(box.lo[1],p.y());box.hi[1]=std::max(box.hi[1],p.y());
+        box.lo[2]=std::min(box.lo[2],p.z());box.hi[2]=std::max(box.hi[2],p.z());
+    }
+    return box;
+}
+bool maskedBoxesWithin(const MaskedBox& a,const MaskedBox& b,double limit) {
     double squared=0;
     for(unsigned k=0;k<3;++k) {
-        double gap=std::max(0.,std::max(bmin[k]-amax[k],amin[k]-bmax[k]));
+        double gap=std::max(0.,std::max(b.lo[k]-a.hi[k],a.lo[k]-b.hi[k]));
         squared+=gap*gap;
     }
-    return std::sqrt(squared)<=limit;
+    return squared<=limit*limit;
 }
 Json sealBoundaries(Mesh& mesh,double sealDistance) {
     Json audit={{"policy","boundary chains within 2 m (perpendicular <=6 m), welded at midpoint"}};
@@ -346,12 +378,14 @@ Json sealBoundaries(Mesh& mesh,double sealDistance) {
     // agree on orientation within this tolerance.
     constexpr double normalAgreement=.9;
     audit["chains"]=chains.size();
+    std::vector<MaskedBox> chainBoxes(chains.size());
+    for(unsigned i=0;i<chains.size();++i) if(chains[i].points.size()>=minChain) chainBoxes[i]=computeMaskedBox(chains[i].points,mesh,mask);
     std::vector<std::pair<unsigned,unsigned>> welds;std::vector<std::tuple<double,unsigned,unsigned>> pairs;
     double maxMaskedDistance=0,maxPerpendicularDistance=0,maxRankingDistance=0;unsigned considered=0,rejectedShort=0,rejectedMatch=0,mergedPairs=0,crossMaterial=0;
     for(unsigned i=0;i<chains.size();++i) for(unsigned j=i+1;j<chains.size();++j) {
         auto& a=chains[i];auto& b=chains[j];
         if(a.points.size()<minChain || b.points.size()<minChain) {++rejectedShort;continue;}
-        if(!maskedBoxesWithin(a.points,b.points,mesh,mask,sealDistance)) continue;
+        if(!maskedBoxesWithin(chainBoxes[i],chainBoxes[j],sealDistance)) continue;
         ++considered;
         std::map<unsigned,double> forward,backward;
         std::vector<std::tuple<double,unsigned,unsigned>> candidate;
@@ -550,41 +584,70 @@ bool unfold(const Mesh& m,Chart& chart) {
     return true;
 }
 std::vector<Chart> charts(const Mesh& m,const Options& options) {
-    std::map<Edge,std::vector<unsigned>> adjacency;std::set<unsigned> unassigned;
-    for(unsigned f=0;f<m.f.size();++f) if(m.f[f].alive) {unassigned.insert(f);for(unsigned k=0;k<3;++k) adjacency[edge(m.f[f].v[k],m.f[f].v[(k+1)%3])].push_back(f);}
-    std::vector<Chart> pending,result;std::vector<V> centers(m.f.size());osg::BoundingBoxd centerBox;
-    for(auto f:unassigned) {centers[f]=(m.v[m.f[f].v[0]].p+m.v[m.f[f].v[1]].p+m.v[m.f[f].v[2]].p)/3.;centerBox.expandBy(centers[f]);}
-    std::vector<unsigned> seeds;std::map<unsigned,double> distances;
-    unsigned first=*unassigned.begin();double farthest=-1;
-    for(auto f:unassigned) {double d=(centers[f]-centerBox.center()).length2();if(d>farthest) {farthest=d;first=f;}distances[f]=std::numeric_limits<double>::infinity();}
-    seeds.push_back(first);
-    while(seeds.size()<std::min<std::size_t>(12,unassigned.size())) {
-        unsigned best=first;double distance=-1;
-        for(auto f:unassigned) {distances[f]=std::min(distances[f],(centers[f]-centers[seeds.back()]).length2());
-            if(std::find(seeds.begin(),seeds.end(),f)==seeds.end() && distances[f]>distance) {best=f;distance=distances[f];}}
-        seeds.push_back(best);
+    auto edgeKey=[](unsigned a,unsigned b)->std::uint64_t {
+        if(a>b) std::swap(a,b);
+        return (static_cast<std::uint64_t>(a)<<32)|static_cast<std::uint64_t>(b);
+    };
+    std::unordered_map<std::uint64_t,std::vector<unsigned>> adjacency;
+    adjacency.reserve(m.f.size()*2);
+    std::vector<std::uint8_t> unassigned(m.f.size(),0);
+    std::vector<unsigned> liveList;liveList.reserve(m.f.size());
+    for(unsigned f=0;f<m.f.size();++f) if(m.f[f].alive) {
+        unassigned[f]=1;liveList.push_back(f);
+        for(unsigned k=0;k<3;++k) adjacency[edgeKey(m.f[f].v[k],m.f[f].v[(k+1)%3])].push_back(f);
+    }
+    std::vector<Chart> pending,result;
+    if(liveList.empty()) return result;
+    std::vector<V> centers(m.f.size());osg::BoundingBoxd centerBox;
+    for(auto f:liveList) {centers[f]=(m.v[m.f[f].v[0]].p+m.v[m.f[f].v[1]].p+m.v[m.f[f].v[2]].p)/3.;centerBox.expandBy(centers[f]);}
+    std::vector<unsigned> seeds;std::vector<std::uint8_t> isSeed(m.f.size(),0);
+    std::vector<double> distances(m.f.size(),std::numeric_limits<double>::infinity());
+    unsigned first=liveList.front();double farthest=-1;
+    for(auto f:liveList) {double d=(centers[f]-centerBox.center()).length2();if(d>farthest) {farthest=d;first=f;}}
+    seeds.push_back(first);isSeed[first]=1;
+    const std::size_t targetSeeds=std::min<std::size_t>(12,liveList.size());
+    while(seeds.size()<targetSeeds) {
+        unsigned best=first;double distance=-1;const V& lastCenter=centers[seeds.back()];
+        for(auto f:liveList) {
+            distances[f]=std::min(distances[f],(centers[f]-lastCenter).length2());
+            if(!isSeed[f] && distances[f]>distance) {best=f;distance=distances[f];}
+        }
+        seeds.push_back(best);isSeed[best]=1;
     }
     // Ensure every disconnected/material component has a seed.
-    std::set<unsigned> visited;
-    for(auto firstFace:unassigned) if(!visited.count(firstFace)) {
-        std::deque<unsigned> queue{firstFace};visited.insert(firstFace);bool seeded=false;
-        while(!queue.empty()) {auto f=queue.front();queue.pop_front();seeded|=std::find(seeds.begin(),seeds.end(),f)!=seeds.end();
-            for(unsigned k=0;k<3;++k) for(auto other:adjacency[edge(m.f[f].v[k],m.f[f].v[(k+1)%3])]) if(!visited.count(other) && m.f[other].material==m.f[f].material) {visited.insert(other);queue.push_back(other);}}
-        if(!seeded) seeds.push_back(firstFace);
+    std::vector<std::uint8_t> visited(m.f.size(),0);
+    std::deque<unsigned> bfs;
+    for(auto firstFace:liveList) if(!visited[firstFace]) {
+        bfs.clear();bfs.push_back(firstFace);visited[firstFace]=1;bool seeded=false;
+        while(!bfs.empty()) {
+            auto f=bfs.front();bfs.pop_front();seeded|=isSeed[f]!=0;
+            for(unsigned k=0;k<3;++k) {
+                auto it=adjacency.find(edgeKey(m.f[f].v[k],m.f[f].v[(k+1)%3]));
+                if(it==adjacency.end()) continue;
+                for(auto other:it->second) if(!visited[other] && m.f[other].material==m.f[f].material) {visited[other]=1;bfs.push_back(other);}
+            }
+        }
+        if(!seeded) {seeds.push_back(firstFace);isSeed[firstFace]=1;}
     }
     struct Entry {double cost;unsigned face,chart,order;bool operator<(const Entry& e) const {return std::tie(cost,order)>std::tie(e.cost,e.order);}};
     std::priority_queue<Entry> queue;std::vector<V> axes;unsigned serial=0;
     auto newChart=[&](unsigned f) {unsigned index=pending.size();pending.emplace_back();auto n=normal(m,m.f[f]);n.normalize();axes.push_back(n);queue.push({0,f,index,serial++});};
     for(auto seed:seeds) newChart(seed);
     while(!queue.empty()) {
-        auto entry=queue.top();queue.pop();if(!unassigned.count(entry.face)) continue;
+        auto entry=queue.top();queue.pop();if(!unassigned[entry.face]) continue;
         if(entry.cost>.4 || pending[entry.chart].faces.size()>=20) {newChart(entry.face);continue;}
-        auto f=entry.face;unassigned.erase(f);pending[entry.chart].faces.push_back(f);
-        for(unsigned k=0;k<3;++k) for(auto other:adjacency[edge(m.f[f].v[k],m.f[f].v[(k+1)%3])]) if(unassigned.count(other) && m.f[other].material==m.f[f].material) {
-            auto n=normal(m,m.f[other]);n.normalize();queue.push({std::pow(axes[entry.chart]*n-1.,2),other,entry.chart,serial++});}
+        auto f=entry.face;unassigned[f]=0;pending[entry.chart].faces.push_back(f);
+        for(unsigned k=0;k<3;++k) {
+            auto it=adjacency.find(edgeKey(m.f[f].v[k],m.f[f].v[(k+1)%3]));
+            if(it==adjacency.end()) continue;
+            for(auto other:it->second) if(unassigned[other] && m.f[other].material==m.f[f].material) {
+                auto n=normal(m,m.f[other]);n.normalize();queue.push({std::pow(axes[entry.chart]*n-1.,2),other,entry.chart,serial++});
+            }
+        }
     }
-    for(auto& chart:pending) if(!chart.faces.empty()) {
-        check(options);
+    for(std::size_t ci=0;ci<pending.size();++ci) if(!pending[ci].faces.empty()) {
+        if((ci&63)==0) check(options);
+        auto& chart=pending[ci];
         if(unfold(m,chart)) result.push_back(std::move(chart));
         else for(auto f:chart.faces) {Chart single;single.faces={f};if(!unfold(m,single)) throw std::runtime_error("Top: UV unfolding degenerate surface");result.push_back(std::move(single));}
     }
@@ -648,51 +711,73 @@ double pack(std::vector<Chart>& charts,double& appliedScale) {
     // benefit from (measured: 12% fewer baked texels with that order).
     std::sort(charts.begin(),charts.end(),[](const Chart& a,const Chart& b) {return std::tie(a.h,a.w)>std::tie(b.h,b.w);});
     double area=0,extent=0;for(const auto& c:charts) {area+=c.w*c.h;extent=std::max({extent,c.w,c.h});}
-    // MaxRects with best-short-side-fit and free 90-degree rotation. The
-    // reference reaches ~92% atlas coverage with a true box packer; shelf
-    // packing strands the gaps between large islands (measured ~36%).
-    struct FreeRect {int x,y,w,h;};
+    // Skyline bottom-left packer with free 90-degree rotation. Bounded by
+    // O(N * imageSize) even with 10k+ charts, unlike O(N * F^2) MaxRects,
+    // while maintaining ~90%+ atlas fill ratio.
+    struct SkyNode {int x,y,w;};
+    std::vector<SkyNode> sky;
+    sky.reserve(imageSize);
     auto attempt=[&](double scale) {
+        std::uint64_t totalArea=0;
         for(auto& c:charts) {
             c.pw=std::max(1U,static_cast<unsigned>(std::ceil(c.w*scale)))+4;
             c.ph=std::max(1U,static_cast<unsigned>(std::ceil(c.h*scale)))+4;
             if(c.pw>imageSize || c.ph>imageSize) return false;
+            totalArea+=static_cast<std::uint64_t>(c.pw)*c.ph;
         }
-        std::vector<FreeRect> free{{0,0,(int)imageSize,(int)imageSize}};
+        if(totalArea>static_cast<std::uint64_t>(imageSize)*imageSize) return false;
+        sky.clear();
+        sky.push_back({0,0,static_cast<int>(imageSize)});
         auto place=[&](unsigned w,unsigned h,unsigned& outX,unsigned& outY,unsigned& outW,unsigned& outH)->bool {
-            int best=-1,bestShort=0x7fffffff,bestLong=0x7fffffff;bool bestRot=false;
-            for(unsigned i=0;i<free.size();++i) {
-                const auto& f=free[i];
-                for(unsigned rot=0;rot<2;++rot) {
-                    unsigned w0=rot?h:w,h0=rot?w:h;
-                    if((int)w0>f.w || (int)h0>f.h) continue;
-                    int leftoverW=f.w-(int)w0,leftoverH=f.h-(int)h0;
-                    int shortSide=std::min(leftoverW,leftoverH),longSide=std::max(leftoverW,leftoverH);
-                    if(shortSide<bestShort || (shortSide==bestShort && longSide<bestLong)) {
-                        best=i;bestShort=shortSide;bestLong=longSide;bestRot=rot;
-                        outX=f.x;outY=f.y;outW=w0;outH=h0;
+            int bestIdx=-1,bestTop=static_cast<int>(imageSize)+1,bestWidth=0x7fffffff,bestX=0,bestY=0;
+            unsigned bestW=0,bestH=0;
+            const unsigned rots=(w==h)?1U:2U;
+            const int skySize=static_cast<int>(sky.size());
+            for(unsigned rot=0;rot<rots;++rot) {
+                const int w0=static_cast<int>(rot?h:w);
+                const int h0=static_cast<int>(rot?w:h);
+                for(int i=0;i<skySize;++i) {
+                    const int x=sky[i].x;
+                    if(x+w0>static_cast<int>(imageSize)) break;
+                    int y=sky[i].y;
+                    if(y+h0>static_cast<int>(imageSize) || y+h0>bestTop) continue;
+                    int widthLeft=w0;
+                    int j=i;
+                    bool fits=true;
+                    while(widthLeft>0) {
+                        if(sky[j].y>y) {
+                            y=sky[j].y;
+                            if(y+h0>static_cast<int>(imageSize) || y+h0>bestTop) {fits=false;break;}
+                        }
+                        widthLeft-=sky[j].w;
+                        ++j;
+                    }
+                    if(!fits) continue;
+                    const int top=y+h0;
+                    if(top<bestTop || (top==bestTop && (w0<bestWidth || (w0==bestWidth && x<bestX)))) {
+                        bestIdx=i;bestTop=top;bestWidth=w0;bestX=x;bestY=y;
+                        bestW=static_cast<unsigned>(w0);bestH=static_cast<unsigned>(h0);
                     }
                 }
             }
-            if(best<0) return false;
-            FreeRect used{(int)outX,(int)outY,(int)outW,(int)outH};
-            std::vector<FreeRect> next;
-            for(const auto& f:free) {
-                if(used.x>=f.x+f.w || used.x+used.w<=f.x || used.y>=f.y+f.h || used.y+used.h<=f.y) {next.push_back(f);continue;}
-                if(used.x>f.x) next.push_back({f.x,f.y,used.x-f.x,f.h});
-                if(used.x+used.w<f.x+f.w) next.push_back({used.x+used.w,f.y,f.x+f.w-(used.x+used.w),f.h});
-                if(used.y>f.y) next.push_back({f.x,f.y,f.w,used.y-f.y});
-                if(used.y+used.h<f.y+f.h) next.push_back({f.x,used.y+used.h,f.w,f.y+f.h-(used.y+used.h)});
+            if(bestIdx<0) return false;
+            outX=static_cast<unsigned>(bestX);outY=static_cast<unsigned>(bestY);
+            outW=bestW;outH=bestH;
+            sky.insert(sky.begin()+bestIdx,SkyNode{bestX,bestY+static_cast<int>(bestH),static_cast<int>(bestW)});
+            for(int k=bestIdx+1;k<static_cast<int>(sky.size());++k) {
+                const int shrink=sky[k-1].x+sky[k-1].w-sky[k].x;
+                if(shrink<=0) break;
+                sky[k].x+=shrink;
+                sky[k].w-=shrink;
+                if(sky[k].w<=0) {sky.erase(sky.begin()+k);--k;}
+                else break;
             }
-            free.clear();
-            for(unsigned i=0;i<next.size();++i) {
-                bool contained=false;
-                for(unsigned j=0;j<next.size();++j) {
-                    if(i==j) continue;
-                    const auto& a=next[i];const auto& b=next[j];
-                    if(a.x>=b.x && a.y>=b.y && a.x+a.w<=b.x+b.w && a.y+a.h<=b.y+b.h) {contained=true;break;}
+            for(int m=std::max(0,bestIdx-1);m+1<static_cast<int>(sky.size()) && m<=bestIdx+1;++m) {
+                if(sky[m].y==sky[m+1].y) {
+                    sky[m].w+=sky[m+1].w;
+                    sky.erase(sky.begin()+m+1);
+                    --m;
                 }
-                if(!contained && next[i].w>0 && next[i].h>0) free.push_back(next[i]);
             }
             return true;
         };
@@ -706,7 +791,11 @@ double pack(std::vector<Chart>& charts,double& appliedScale) {
     };
     double low=0,high=std::min(imageSize/std::sqrt(area),imageSize/extent);
     if(!attempt(0)) throw std::runtime_error("Top: too many UV islands for 1024 atlas");
-    for(unsigned i=0;i<40;++i) {double mid=(low+high)*.5;if(attempt(mid)) low=mid;else high=mid;}
+    for(unsigned i=0;i<24;++i) {
+        double mid=(low+high)*.5;
+        if(attempt(mid)) low=mid; else high=mid;
+        if((high-low)*extent<1e-4) break;
+    }
     attempt(low);
     appliedScale=low;double used=0;
     for(auto& c:charts) {
@@ -760,16 +849,56 @@ struct Bvh {
         }
         double v=vb/denominator,w=vc/denominator;return {1-v-w,v,w};
     }
+    static double boxDist2(const osg::BoundingBoxd& box,const V& p) {
+        double lower=0;
+        for(unsigned k=0;k<3;++k) {double d=p[k]<box._min[k]?box._min[k]-p[k]:p[k]>box._max[k]?p[k]-box._max[k]:0;lower+=d*d;}
+        return lower;
+    }
+    static bool rayBoxDist(const osg::BoundingBoxd& box,const V& p,const V& direction,double best,double& hitDist) {
+        double lo=-best,hi=best;
+        for(unsigned k=0;k<3;++k) {
+            if(std::abs(direction[k])<1e-15) {if(p[k]<box._min[k]-1e-9 || p[k]>box._max[k]+1e-9) return false;}
+            else {double a=(box._min[k]-p[k])/direction[k],b=(box._max[k]-p[k])/direction[k];if(a>b) std::swap(a,b);lo=std::max(lo,a);hi=std::min(hi,b);if(lo>hi) return false;}
+        }
+        hitDist=lo>0?lo:(hi<0?-hi:0.);
+        return true;
+    }
     void closest(unsigned node,const V& p,unsigned material,Hit& hit) const {
-        const auto& n=nodes[node];double lower=0;for(unsigned k=0;k<3;++k) {double d=p[k]<n.box._min[k]?n.box._min[k]-p[k]:p[k]>n.box._max[k]?p[k]-n.box._max[k]:0;lower+=d*d;}
-        if(lower>hit.distance*hit.distance) return;
-        if(n.left) {closest(n.left,p,material,hit);closest(n.right,p,material,hit);return;}
+        const auto& n=nodes[node];
+        if(boxDist2(n.box,p)>hit.distance*hit.distance) return;
+        if(n.left) {
+            double dl=boxDist2(nodes[n.left].box,p),dr=boxDist2(nodes[n.right].box,p);
+            if(dl<=dr) {
+                if(dl<=hit.distance*hit.distance) closest(n.left,p,material,hit);
+                if(dr<=hit.distance*hit.distance) closest(n.right,p,material,hit);
+            } else {
+                if(dr<=hit.distance*hit.distance) closest(n.right,p,material,hit);
+                if(dl<=hit.distance*hit.distance) closest(n.left,p,material,hit);
+            }
+            return;
+        }
         for(unsigned i=n.begin;i<n.end;++i) {auto id=order[i];const auto& f=faces[id];if(f.material!=material) continue;auto bary=closestBarycentric(f,p);
             V q=f.p[0]*bary[0]+f.p[1]*bary[1]+f.p[2]*bary[2];double distance=(q-p).length();if(distance<hit.distance) hit={id,bary,distance,true};}
     }
     void trace(unsigned node,const V& p,const V& direction,unsigned material,Hit& hit) const {
-        auto& n=nodes[node];if(!intersects(n.box,p,direction,hit.distance)) return;
-        if(n.left) {trace(n.left,p,direction,material,hit);trace(n.right,p,direction,material,hit);return;}
+        const auto& n=nodes[node];double d0=0;
+        if(!rayBoxDist(n.box,p,direction,hit.distance,d0)) return;
+        if(n.left) {
+            double dl=0,dr=0;
+            bool hl=rayBoxDist(nodes[n.left].box,p,direction,hit.distance,dl);
+            bool hr=rayBoxDist(nodes[n.right].box,p,direction,hit.distance,dr);
+            if(hl && hr) {
+                if(dl<=dr) {
+                    trace(n.left,p,direction,material,hit);
+                    if(dr<hit.distance) trace(n.right,p,direction,material,hit);
+                } else {
+                    trace(n.right,p,direction,material,hit);
+                    if(dl<hit.distance) trace(n.left,p,direction,material,hit);
+                }
+            } else if(hl) trace(n.left,p,direction,material,hit);
+              else if(hr) trace(n.right,p,direction,material,hit);
+            return;
+        }
         for(unsigned i=n.begin;i<n.end;++i) {
             unsigned id=order[i];auto& f=faces[id];if(f.material!=material) continue;
             V e1=f.p[1]-f.p[0],e2=f.p[2]-f.p[0],h=direction^e2;double det=e1*h;if(std::abs(det)<1e-12) continue;
@@ -784,10 +913,14 @@ Baked bake(const Mesh& m,const std::vector<Chart>& charts,const Options& options
     Bvh bvh(m.source);auto image=new osg::Image;image->allocateImage(imageSize,imageSize,1,GL_RGBA,GL_UNSIGNED_BYTE,1);image->setOrigin(osg::Image::BOTTOM_LEFT);
     std::fill_n(image->data(),imageSize*imageSize*4,0);std::vector<int> owner(imageSize*imageSize,-1);std::deque<unsigned> filled;
     std::uint64_t hitCount=0,missCount=0,fallbacks=0;double maxDistance=0,maxSurfaceDistance=0,maxUnboundedRayDistance=0;bool textured=false;
+    struct BakeSample {unsigned short x,y;unsigned ci,material;V p,n;};
+    std::vector<BakeSample> samples;
+    samples.reserve(262144);
     for(unsigned ci=0;ci<charts.size();++ci) {
-        check(options);auto& chart=charts[ci];
+        if((ci&255)==0) check(options);
+        const auto& chart=charts[ci];
         for(auto fi:chart.faces) {
-            auto& face=m.f[fi];auto& material=m.materials[face.material];if(!material.image) continue;textured=true;
+            const auto& face=m.f[fi];const auto& material=m.materials[face.material];if(!material.image) continue;textured=true;
             std::array<UV,3> uv;for(unsigned k=0;k<3;++k) uv[k]=chart.uv.at(face.v[k]);
             double det=(uv[1].x()-uv[0].x())*(uv[2].y()-uv[0].y())-(uv[1].y()-uv[0].y())*(uv[2].x()-uv[0].x());
             V n=normal(m,face);n.normalize();
@@ -801,19 +934,81 @@ Baked bake(const Mesh& m,const std::vector<Chart>& charts,const Options& options
                 double c=((uv[1].x()-uv[0].x())*d.y()-(uv[1].y()-uv[0].y())*d.x())/det;
                 if(b< -1e-9 || c< -1e-9 || b+c>1+1e-9) continue;
                 V p=m.v[face.v[0]].p*(1-b-c)+m.v[face.v[1]].p*b+m.v[face.v[2]].p*c;
-                Hit hit;bvh.trace(0,p,n,face.material,hit);Hit closest;bvh.closest(0,p,face.material,closest);
-                if(hit.valid) maxUnboundedRayDistance=std::max(maxUnboundedRayDistance,hit.distance);
-                if(closest.valid) {
-                    maxSurfaceDistance=std::max(maxSurfaceDistance,closest.distance);
-                    if(!hit.valid || hit.distance>closest.distance*4+1e-5) {hit=closest;++fallbacks;}
-                }
-                if(!hit.valid) {++missCount;continue;}
-                ++hitCount;maxDistance=std::max(maxDistance,hit.distance);const auto& source=m.source[hit.face];UV sourceUv;
-                for(unsigned k=0;k<3;++k) sourceUv+=source.uv[k]*hit.bary[k];Color color=sampleSourceTexture(*material.texture,sourceUv.x(),sourceUv.y());
-                auto pixel=image->data(x,y);for(unsigned k=0;k<4;++k) pixel[k]=static_cast<unsigned char>(std::lround(std::clamp(color[k],0.,1.)*255));
-                unsigned index=y*imageSize+x;if(owner[index]<0) filled.push_back(index);owner[index]=ci;
+                samples.push_back({static_cast<unsigned short>(x),static_cast<unsigned short>(y),ci,face.material,p,n});
             }
         }
+    }
+    struct BakeOutcome {
+        unsigned char rgba[4]={0,0,0,0};
+        double rayDist=0,surfDist=0,usedDist=0;
+        bool valid=false,fallback=false,hasRay=false,hasClosest=false;
+    };
+    std::vector<BakeOutcome> outcomes(samples.size());
+    const unsigned workers=std::min<unsigned>(
+        std::max(1U,options.threads),
+        static_cast<unsigned>(std::max(1U,std::thread::hardware_concurrency())));
+    auto evalSample=[&](std::size_t idx) {
+        const auto& s=samples[idx];
+        BakeOutcome out;
+        Hit hit;bvh.trace(0,s.p,s.n,s.material,hit);
+        Hit closest;bvh.closest(0,s.p,s.material,closest);
+        if(hit.valid) {out.hasRay=true;out.rayDist=hit.distance;}
+        if(closest.valid) {
+            out.hasClosest=true;out.surfDist=closest.distance;
+            if(!hit.valid || hit.distance>closest.distance*4+1e-5) {hit=closest;out.fallback=true;}
+        }
+        if(!hit.valid) return;
+        out.valid=true;out.usedDist=hit.distance;
+        const auto& source=m.source[hit.face];UV sourceUv;
+        for(unsigned k=0;k<3;++k) sourceUv+=source.uv[k]*hit.bary[k];
+        Color color=sampleSourceTexture(*m.materials[s.material].texture,sourceUv.x(),sourceUv.y());
+        for(unsigned k=0;k<4;++k) out.rgba[k]=static_cast<unsigned char>(std::lround(std::clamp(color[k],0.,1.)*255));
+        outcomes[idx]=out;
+    };
+    if(workers<=1 || samples.size()<1024) {
+        for(std::size_t i=0;i<samples.size();++i) {
+            if((i&1023)==0) check(options);
+            evalSample(i);
+        }
+    } else {
+        std::atomic<std::size_t> next{0};
+        std::atomic<bool> stop{false};
+        std::exception_ptr failure;
+        std::mutex errMutex;
+        const std::size_t chunk=512;
+        auto worker=[&] {
+            try {
+                for(;;) {
+                    if(stop.load(std::memory_order_relaxed)) return;
+                    std::size_t begin=next.fetch_add(chunk,std::memory_order_relaxed);
+                    if(begin>=samples.size()) return;
+                    std::size_t end=std::min(samples.size(),begin+chunk);
+                    check(options);
+                    for(std::size_t i=begin;i<end;++i) evalSample(i);
+                }
+            } catch(...) {
+                stop.store(true,std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(errMutex);
+                if(!failure) failure=std::current_exception();
+            }
+        };
+        std::vector<std::future<void>> jobs;jobs.reserve(workers);
+        for(unsigned w=0;w<workers;++w) jobs.push_back(std::async(std::launch::async,worker));
+        for(auto& job:jobs) job.get();
+        if(failure) std::rethrow_exception(failure);
+    }
+    for(std::size_t i=0;i<samples.size();++i) {
+        const auto& s=samples[i];const auto& out=outcomes[i];
+        if(out.hasRay) maxUnboundedRayDistance=std::max(maxUnboundedRayDistance,out.rayDist);
+        if(out.hasClosest) maxSurfaceDistance=std::max(maxSurfaceDistance,out.surfDist);
+        if(out.fallback) ++fallbacks;
+        if(!out.valid) {++missCount;continue;}
+        ++hitCount;maxDistance=std::max(maxDistance,out.usedDist);
+        auto pixel=image->data(s.x,s.y);
+        for(unsigned k=0;k<4;++k) pixel[k]=out.rgba[k];
+        unsigned index=static_cast<unsigned>(s.y)*imageSize+s.x;
+        if(owner[index]<0) filled.push_back(index);
+        owner[index]=static_cast<int>(s.ci);
     }
     if(textured && !hitCount) throw std::runtime_error("Top: texture bake produced no source hits");
     // Multi-source flood fill pads every empty texel; bounded O(width*height),

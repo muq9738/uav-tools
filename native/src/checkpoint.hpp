@@ -21,7 +21,8 @@ public:
     fs::path work() const;
     std::unique_lock<std::mutex> lockEntry(const std::string& key);
     Json entry(const std::string& key) const;
-    void save(const std::string& key,Json value,const std::vector<std::string>& assets);
+    void save(const std::string& key,Json value,const std::vector<std::string>& assets,bool flushLedger=true);
+    void flushLedger();
     std::uint64_t filesCompleted() const;
     bool wasResumed(const std::string& key) const;
     void verifyAssets(bool finalized=false,const Json& derivedAssets=Json::object(),unsigned threads=1) const;

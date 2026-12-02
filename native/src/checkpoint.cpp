@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -74,6 +75,23 @@ public:
     }
 };
 Json sealed(const Json& payload) {return {{"format",1},{"sha256",sha256(payload.dump())},{"payload",payload}};}
+std::string buildSealedPayload(const std::string& body,std::string& digestOut) {
+    digestOut=sha256(body);
+    std::string out;
+    out.reserve(body.size()+104);
+    out.append("{\"format\":1,\"sha256\":\"");
+    out.append(digestOut);
+    out.append("\",\"payload\":");
+    out.append(body);
+    out.push_back('}');
+    return out;
+}
+std::string atomicSealedJson(const fs::path& file,const Json& payload) {
+    std::string digest;
+    std::string text=buildSealedPayload(payload.dump(),digest);
+    atomicWrite(file,Bytes(text.begin(),text.end()));
+    return digest;
+}
 Json unseal(const fs::path& file) {
     if(!fs::is_regular_file(fs::symlink_status(file))) throw std::runtime_error("检查点记录缺失或不是普通文件: "+file.u8string());
     try {
@@ -147,6 +165,9 @@ void verifyInputIdentity(const Json& inputs,const std::function<void()>& checkCa
 struct Checkpoint::Impl {
     fs::path directory;std::string identity;Json state;
     bool owned=false,keep=false;
+    bool ledgerDirty=false;
+    std::size_t pendingLedgerUpdates=0;
+    std::chrono::steady_clock::time_point lastLedgerFlush=std::chrono::steady_clock::now();
     mutable std::mutex mutex;
     std::map<std::string,Json> entries;
     std::set<std::string> resumed;
@@ -239,19 +260,42 @@ std::unique_lock<std::mutex> Checkpoint::lockEntry(const std::string& key) {
 Json Checkpoint::entry(const std::string& key) const {
     std::lock_guard<std::mutex> guard(impl_->mutex);auto it=impl_->entries.find(key);return it==impl_->entries.end()?Json():it->second;
 }
-void Checkpoint::save(const std::string& key,Json value,const std::vector<std::string>& assets) {
+void Checkpoint::save(const std::string& key,Json value,const std::vector<std::string>& assets,bool flushNow) {
     if(!validKey(key)) throw std::runtime_error("非法检查点键");
     value["identity"]=impl_->identity;value["assets"]=Json::object();
     for(const auto& name:assets) value["assets"][name]=fileIdentity(assetPath(work(),name));
-    std::lock_guard<std::mutex> guard(impl_->mutex);
-    auto previous=impl_->entries.find(key);
-    if(previous!=impl_->entries.end()) for(auto it=previous->second.at("assets").begin();it!=previous->second.at("assets").end();++it)
-        if(!value["assets"].contains(it.key()) || value["assets"][it.key()]!=it.value()) throw std::runtime_error("已持久化资产在子树完成前改变: "+it.key());
+    std::string digest;
+    std::string sealedText=buildSealedPayload(value.dump(),digest);
+    {
+        std::lock_guard<std::mutex> guard(impl_->mutex);
+        auto previous=impl_->entries.find(key);
+        if(previous!=impl_->entries.end()) for(auto it=previous->second.at("assets").begin();it!=previous->second.at("assets").end();++it)
+            if(!value["assets"].contains(it.key()) || value["assets"][it.key()]!=it.value()) throw std::runtime_error("已持久化资产在子树完成前改变: "+it.key());
+    }
     // Record then ledger: a crash between the two is rejected on resume. The
     // ledger detects deletion even for a prepared index with no local assets.
-    atomicJson(directory()/"entries"/(key+".json"),sealed(value));
-    impl_->state["entries"][key]=sha256(value.dump());atomicJson(directory()/"state.json",sealed(impl_->state));
+    // Entry files are keyed per instance and written outside the global mutex.
+    atomicWrite(directory()/"entries"/(key+".json"),Bytes(sealedText.begin(),sealedText.end()));
+    std::lock_guard<std::mutex> guard(impl_->mutex);
+    impl_->state["entries"][key]=digest;
     impl_->entries[key]=std::move(value);
+    impl_->ledgerDirty=true;
+    ++impl_->pendingLedgerUpdates;
+    auto now=std::chrono::steady_clock::now();
+    if(flushNow || impl_->pendingLedgerUpdates>=128 || (now-impl_->lastLedgerFlush)>=std::chrono::seconds(2)) {
+        atomicSealedJson(directory()/"state.json",impl_->state);
+        impl_->ledgerDirty=false;
+        impl_->pendingLedgerUpdates=0;
+        impl_->lastLedgerFlush=now;
+    }
+}
+void Checkpoint::flushLedger() {
+    std::lock_guard<std::mutex> guard(impl_->mutex);
+    if(!impl_->ledgerDirty) return;
+    atomicSealedJson(directory()/"state.json",impl_->state);
+    impl_->ledgerDirty=false;
+    impl_->pendingLedgerUpdates=0;
+    impl_->lastLedgerFlush=std::chrono::steady_clock::now();
 }
 std::uint64_t Checkpoint::filesCompleted() const {std::lock_guard<std::mutex> guard(impl_->mutex);return impl_->entries.size();}
 bool Checkpoint::wasResumed(const std::string& key) const {return impl_->resumed.count(key)!=0;}

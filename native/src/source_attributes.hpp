@@ -40,6 +40,21 @@ inline osg::Vec4d sampleSourceTexture(const osg::Texture& texture,double u,doubl
     };
     auto x=axis(u,image.s(),texture.getWrap(osg::Texture::WRAP_S));
     auto y=axis(v,image.t(),texture.getWrap(osg::Texture::WRAP_T));
+    const auto fmt=image.getPixelFormat();
+    if (!image.isCompressed() && image.getDataType()==GL_UNSIGNED_BYTE && image.data() &&
+        (fmt==GL_RGB || fmt==GL_RGBA || fmt==GL_BGR || fmt==GL_BGRA)) {
+        const unsigned char* base=image.data();
+        const std::size_t rowStep=static_cast<std::size_t>(image.getRowStepInBytes());
+        const std::size_t channels=(fmt==GL_RGBA || fmt==GL_BGRA) ? 4U : 3U;
+        const bool bgr=(fmt==GL_BGR || fmt==GL_BGRA);
+        constexpr double inv255=1.0/255.0;
+        auto pixel=[&](int i,int j) {
+            const unsigned char* p=base+static_cast<std::size_t>(j)*rowStep+static_cast<std::size_t>(i)*channels;
+            return osg::Vec4d((bgr?p[2]:p[0])*inv255,p[1]*inv255,(bgr?p[0]:p[2])*inv255,channels==4 ? p[3]*inv255 : 1.0);
+        };
+        return (pixel(x.a,y.a)*(1-x.t)+pixel(x.b,y.a)*x.t)*(1-y.t)+
+               (pixel(x.a,y.b)*(1-x.t)+pixel(x.b,y.b)*x.t)*y.t;
+    }
     auto pixel=[&](int i,int j){return osg::Vec4d(image.getColor(i,j,0));};
     return (pixel(x.a,y.a)*(1-x.t)+pixel(x.b,y.a)*x.t)*(1-y.t)+
            (pixel(x.a,y.b)*(1-x.t)+pixel(x.b,y.b)*x.t)*y.t;
