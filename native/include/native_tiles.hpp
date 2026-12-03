@@ -33,7 +33,7 @@ std::uint64_t residentBytes();
 std::string contentKey(const Bytes& bytes);
 Bytes readBytes(const fs::path& file);
 void atomicWrite(const fs::path& file, const Bytes& bytes);
-void atomicJson(const fs::path& file, const Json& value);
+void atomicJson(const fs::path& file, const Json& value, int indent = 2);
 // TRIANGLES may cyclically rotate each face; vertex values, winding and face order stay exact.
 Bytes encodeMeshopt(const void* data, std::size_t length, std::size_t stride, bool indices, bool triangles=false);
 Bytes decodeMeshopt(const Bytes& encoded, std::size_t count, std::size_t stride, bool indices);

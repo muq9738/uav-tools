@@ -846,7 +846,7 @@ Json buildPreview(const Json& mainRoot,const Json& records,const Options& option
                       {"children",std::move(previewChildren)}};
     atomicJson(options.output/"tileset.json",{{"asset",{{"version","1.1"},{"generator",kAssetGenerator}}},
                                               {"geometricError",rootError},
-                                              {"root",previewRoot}});
+                                              {"root",previewRoot}},-1);
 
     double simplificationRatio=sourceTrianglesAllLods>0
         ? static_cast<double>(trianglesAllLods)/static_cast<double>(sourceTrianglesAllLods)

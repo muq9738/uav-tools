@@ -65,6 +65,12 @@ std::map<std::string,std::string> previewAssets(const fs::path& root) {
         result[item.path().lexically_relative(root).generic_u8string()]=contentKey(readBytes(item.path()));return result;
 }
 Json gltf(const fs::path& file) {auto bytes=readBytes(file);std::uint32_t length=0;std::memcpy(&length,bytes.data()+12,4);return Json::parse(bytes.begin()+20,bytes.begin()+20+length);}
+Json compactManifest(const fs::path& file) {
+    auto bytes=readBytes(file);
+    auto manifest=Json::parse(bytes);
+    require(std::string(bytes.begin(),bytes.end())==manifest.dump(),"入口清单应紧凑写出");
+    return manifest;
+}
 bool hasExt(const Json& doc,const char* name) {
     if(!doc.contains("extensionsRequired")) return false;
     const auto& req=doc["extensionsRequired"];
@@ -92,9 +98,9 @@ int main(int argc,char** argv) {
         require(report["preview"]["status"]=="complete" && report["preview"]["algorithm"]=="mesh-preview-v2" && report["preview"]["streamingLod"]==true,"预览摘要");
         require(report["preview"]["geometryEncoding"]=="EXT_meshopt_compression+KHR_mesh_quantization" && report["preview"]["textureFormat"]=="original","预览编码摘要");
         require(mainAssets(enabled.output)==expected,"开关预览前后主 tileset/content/textures/tiles 必须逐字节一致");
-        const auto mainManifest=Json::parse(readBytes(enabled.output/"tileset.json"));
+        const auto mainManifest=compactManifest(enabled.output/"tileset.json");
         const auto generator=mainManifest.at("asset").at("generator").get<std::string>();
-        const auto previewManifest=Json::parse(readBytes(enabled.output/"preview/tileset.json"));
+        const auto previewManifest=compactManifest(enabled.output/"preview/tileset.json");
         require(previewManifest.at("asset")==mainManifest.at("asset"),"Preview tileset must use the same asset metadata as the main tileset");
         auto previewTris=report["preview"]["triangles"].get<std::uint64_t>();
         require(previewTris>0 && previewTris<416,"预览叶层三角面应通过锁边 QEM 简化显著低于源面数 416");

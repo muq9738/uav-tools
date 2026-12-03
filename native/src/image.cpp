@@ -41,8 +41,8 @@ void atomicWrite(const fs::path& p,const Bytes& bytes) {
     }
     fs::rename(temporary,p);
 }
-void atomicJson(const fs::path& p,const Json& j) {
-    auto s=j.dump(2); atomicWrite(p,Bytes(s.begin(),s.end()));
+void atomicJson(const fs::path& p,const Json& j,int indent) {
+    auto s=j.dump(indent); atomicWrite(p,Bytes(s.begin(),s.end()));
 }
 namespace {
 std::string mime(const Bytes& b) {

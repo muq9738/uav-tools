@@ -64,7 +64,8 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--config') opts.config = argv[++i];
+    if (arg === '--first-zoom') opts.firstZoom = true;
+    else if (arg === '--config') opts.config = argv[++i];
     else if (arg === '--cesium-dir') opts.cesiumDir = argv[++i];
     else if (arg === '--source-dir') opts.sourceDir = argv[++i];
     else if (arg === '--preserve-dir') opts.preserveDir = argv[++i];
@@ -106,6 +107,7 @@ function parseArgs(argv) {
   --variants <v1,v2>              待采集变体列表（默认: native）
   --poses <p1,p2>                 相机姿态序列（默认: near,side,overview,near-return）
   --diagnostic-overrides <json>   仅限显式诊断实验覆盖项（启用后标记 consumerDefaultConfig=false）
+  --first-zoom                    按 config.firstZoom 的 overview、roof、neighbor 机位测试首次拉近和回访
   --motion-seconds 24            独立冷内容加载及暖驻留连续24秒相机运动（无截图/全树审计）
   --measure-frames <30..240>      稳态CPU/GPU逐帧采样；与质量截图分开运行
   --capture-quality              单独质量采集：PNG及深度拾取；不作为性能计时结果
@@ -122,6 +124,8 @@ function parseArgs(argv) {
     throw new Error('必须提供 --config <compare-config.json>');
   }
   assert.ok(!(opts.captureQuality && (opts.measureFrames || opts.motionSeconds)), 'quality capture and frame timing must run separately');
+  if (opts.firstZoom) assert.ok(!opts.captureQuality && !opts.measureFrames && !opts.motionSeconds,
+    '--first-zoom runs a separate trajectory');
   return opts;
 }
 
@@ -191,6 +195,13 @@ export function assertResidencyReportInvariants(rawReport, { expectedDiagnosticO
       !expectedDiagnosticOverrides,
       `${v.variant}: consumerDefaultConfig 标记异常`,
     );
+    if (v.firstZoom) {
+      const reference = variants[0].firstZoom.stops;
+      for (const [index, stop] of v.firstZoom.stops.entries()) {
+        assert.equal(stop.referenceHash, reference[index].referenceHash,
+          `${v.variant}/${stop.name}: 稳态画面与同轮首组不一致`);
+      }
+    }
     for (const p of v.poses) {
       for (const [k, ok] of Object.entries(p.invariants)) {
         assert.equal(ok, true, `${v.variant}/${p.poseName} 不变量 ${k} 失败`);
@@ -215,6 +226,14 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const cesiumDir = await resolveCesiumBuildDir(opts.cesiumDir);
   const rawConfig = JSON.parse(await fsp.readFile(path.resolve(opts.config), 'utf8'));
+  if (opts.firstZoom) {
+    for (const key of ['overview', 'roof', 'neighbor']) {
+      const pose = rawConfig.firstZoom?.[key];
+      assert.ok(pose?.target?.length === 3 && pose.target.every(Number.isFinite) &&
+        [pose.yaw, pose.pitch, pose.ratio].every(Number.isFinite) && pose.ratio > 0, `invalid firstZoom.${key}`);
+    }
+    assert.equal(new Set(opts.variants).size, opts.variants.length, 'cold runs require distinct asset URLs');
+  }
   const configForPage = structuredClone(rawConfig);
   configForPage.variants ??= {};
 
@@ -263,6 +282,7 @@ async function main() {
     qualityPoints: opts.qualityPoints,
     compareQualitySampling: opts.compareQualitySampling,
     measureFrames: opts.measureFrames,
+    firstZoom: Boolean(opts.firstZoom),
     motionSeconds: opts.motionSeconds,
   };
 
@@ -320,6 +340,7 @@ async function main() {
         return;
       }
       res.setHeader('Content-Type', MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream');
+      if (opts.firstZoom && prefix.startsWith('/assets/')) res.setHeader('Cache-Control', 'private, max-age=3600');
       res.setHeader('Content-Length', stat.size);
       fs.createReadStream(filePath).pipe(res);
     });
@@ -348,9 +369,10 @@ try {
     mobile: false,
   });
   await page.cdp("Network.enable");
-  await page.cdp("Network.setCacheDisabled", { cacheDisabled: true });
+  await page.cdp("Network.setCacheDisabled", { cacheDisabled: ${!opts.firstZoom} });
   await page.goto(${JSON.stringify(`http://127.0.0.1:${port}/diagnostics.html`)}, { timeout: 30000 });
   await page.waitForFunction(() => window.cesiumDiagnosticsReady === true, undefined, { timeout: 30000 });
+  ${opts.firstZoom ? `await page.cdp('Network.emulateNetworkConditions', {offline:false,latency:40,downloadThroughput:5000000,uploadThroughput:1000000});` : ''}
   // evaluate has a fixed browser safety timeout; its second argument is page data,
   // not timeout options. Start the job and observe completion in bounded calls.
   await page.evaluate(() => {
@@ -430,6 +452,8 @@ try {
     variant: v.variant,
     consumerDefaultConfig: v.consumerDefaultConfig,
     glUploads: v.glUploads,
+    ...(v.firstZoom ? { stops: v.firstZoom.stops.map(({ name, imageMatchMs }) => ({ name, imageMatchMs })),
+      roofMoveP95Ms: v.firstZoom.moves[0].frameIntervalsMs.p95, assetResponses: v.firstZoom.resources.length } : {}),
     poses: v.poses.map((p) => ({
       pose: p.poseName,
       configuredSSE: p.lifecycle.sse.configuredMaximumSSE,

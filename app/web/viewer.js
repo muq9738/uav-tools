@@ -1,6 +1,7 @@
 /* global Cesium */
 
 import { installModelCamera } from './viewer-camera.js';
+import { createRefinementTransition } from './refinement-transition.js';
 
 const C = Cesium;
 const parameters = new URLSearchParams(location.search);
@@ -12,6 +13,7 @@ const $ = selector => document.querySelector(selector);
 let viewer;
 let tileset;
 let modelCamera;
+let refinementTransition;
 let ready = false;
 let failed = false;
 let errorMessage = '';
@@ -108,18 +110,18 @@ function updateStatistics() {
       : '正在生成首帧';
     $('#loading-progress').style.width = `${Math.min(92, 18 + stats.numberOfTilesWithContentReady * 2)}%`;
   }
+  if (!ready && triangles > 0 && stats.selected > 0) {
+    ready = true;
+    loadedMilliseconds = Math.round(performance.now() - loadStarted);
+    if (lightweight) viewer.scene.requestRenderMode = true;
+    $('#loading-progress').style.width = '100%';
+    $('#loading').hidden = true;
+    $('#stats').classList.add('ready');
+    $('#fit').disabled = false;
+    document.querySelectorAll('[data-view]').forEach(button => { button.disabled = false; });
+    modelCamera?.refreshCenter();
+  }
   if (tileset.tilesLoaded && triangles > 0 && pending === 0 && processing === 0) {
-    if (!ready) {
-      ready = true;
-      loadedMilliseconds = Math.round(performance.now() - loadStarted);
-      if (lightweight) viewer.scene.requestRenderMode = true;
-      $('#loading-progress').style.width = '100%';
-      $('#loading').hidden = true;
-      $('#stats').classList.add('ready');
-      $('#fit').disabled = false;
-      document.querySelectorAll('[data-view]').forEach(button => { button.disabled = false; });
-      modelCamera?.refreshCenter();
-    }
     $('#load-state').textContent = '已就绪';
   } else {
     $('#load-state').textContent = pending + processing > 0 ? `加载 ${pending + processing}` : '加载中';
@@ -151,10 +153,8 @@ function tilesetOptions(maximumScreenSpaceError) {
     maximumScreenSpaceError,
     cacheBytes: 800 * 1024 * 1024,
     maximumCacheOverflowBytes: 200 * 1024 * 1024,
-    skipLevelOfDetail: true,
-    baseScreenSpaceError: 48,
-    skipScreenSpaceErrorFactor: 8,
-    skipLevels: 1,
+    // Traverse REPLACE parents before requesting fine levels on a cold approach.
+    skipLevelOfDetail: false,
     foveatedScreenSpaceError: true,
     foveatedConeSize: .25,
     foveatedMinimumScreenSpaceErrorRelaxation: 4,
@@ -234,7 +234,8 @@ async function start() {
       scene3DOnly: true,
       useBrowserRecommendedResolution: false,
       msaaSamples: 4,
-      targetFrameRate: 30,
+      // 保真页的相机交互跟随显示刷新率，停稳后由 requestRenderMode 按需绘制。
+      targetFrameRate: lightweight ? 30 : undefined,
       contextOptions: {
         allowTextureFilterAnisotropic: true,
         webgl: { alpha: false, antialias: true, depth: true, powerPreference: 'high-performance' },
@@ -282,6 +283,13 @@ async function start() {
     });
     tileset = await C.Cesium3DTileset.fromUrl(resource, tilesetOptions(Number($('#quality').value)));
     if (lightweight) window.__lightTileset = tileset;
+    refinementTransition = createRefinementTransition(scene.canvas);
+    const visible = new Set();
+    scene.preRender.addEventListener(() => visible.clear());
+    tileset.tileVisible.addEventListener(tile => visible.add(tile));
+    scene.postRender.addEventListener(() => {
+      refinementTransition.afterRender(visible, scene.camera.viewMatrix, scene.camera.frustum.projectionMatrix);
+    });
     scene.primitives.add(tileset);
     modelCamera = installModelCamera(viewer, tileset, {
       onActivity(activity) {
@@ -314,8 +322,6 @@ $('#quality').addEventListener('input', event => {
   const value = Number(event.target.value);
   if (tileset) {
     tileset.maximumScreenSpaceError = value;
-    tileset.skipLevels = value <= 8 ? 0 : 1;
-    tileset.baseScreenSpaceError = value <= 8 ? 24 : value >= 24 ? 80 : 48;
     tileset.dynamicScreenSpaceErrorFactor = value <= 8 ? 2 : value >= 24 ? 6 : 4;
     viewer?.scene.requestRender();
   }
@@ -329,6 +335,7 @@ window.addEventListener('keydown', event => {
 });
 window.addEventListener('beforeunload', () => {
   clearTimeout(noticeTimer);
+  refinementTransition?.dispose();
   modelCamera?.destroy();
   if (tileset && !tileset.isDestroyed()) tileset.trimLoadedTiles();
   if (viewer && !viewer.isDestroyed()) viewer.destroy();

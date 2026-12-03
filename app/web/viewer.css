@@ -92,6 +92,7 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
 .icon-button { width: 34px; padding: 0; }
 #viewport { position: relative; height: calc(100% - 62px); overflow: hidden; background: var(--canvas); }
 #cesium { position: absolute; inset: 0; }
+canvas.refinement-transition { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .cesium-viewer, .cesium-widget, .cesium-widget canvas { width: 100%; height: 100%; }
 .cesium-widget canvas { touch-action: none; outline: none; }
 .cesium-viewer-bottom { right: 12px; bottom: 9px; left: auto !important; }

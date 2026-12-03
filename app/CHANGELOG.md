@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.6.20
+
+- Let the full-detail viewer follow the display refresh rate during camera movement and render on demand at rest. Existing tilesets can use the updated viewer immediately.
+- Reveal the first drawable tile while finer tiles are loading. Once the camera settles, blend the parent view into newly visible detail over 180 ms. The lightweight preview prioritizes visible detail when the tile cache reaches its limit.
+- Write compact entry manifests for full-detail and lightweight tilesets. Add diagnostics for parent-to-child replacement costs, time to visual detail, and frame intervals during the first zoom.
+
 ## 0.6.19
 
 - Extract full-resolution JPEGs from MP4 videos in the new Video Frame Extraction tool. Preview the source resolution, optionally select a region to track, and retain frame timestamps and available DJI subtitle positioning.

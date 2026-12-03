@@ -4,6 +4,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { TilesRenderer } from '3d-tiles-renderer';
+import { createRefinementTransition } from './refinement-transition.js';
 
 const parameters = new URLSearchParams(location.search);
 const jobId = parameters.get('job') || '';
@@ -15,6 +16,7 @@ const loadStarted = performance.now();
 const weakHardware = (navigator.hardwareConcurrency || 4) <= 4 || (navigator.deviceMemory || 8) <= 4;
 
 let renderer;
+let refinementTransition;
 let controls;
 let tiles;
 let ktx2Loader;
@@ -91,8 +93,16 @@ function requestRender() {
     if (!interacting || !modelLoaded) {
       updateAdaptiveErrorTarget();
       tiles?.update();
+      // Under cache pressure, off-screen siblings pulled in by loadAncestors can
+      // keep an entire REPLACE family waiting. Keep the active parents while
+      // the renderer loads the visible descendants within its existing budget.
+      if (tiles?.loadAncestors && tiles.stats.refused > 0 && tiles.visibleTiles.size > 0) {
+        tiles.loadAncestors = false;
+        requestRender();
+      }
     }
     renderer.render(scene, camera);
+    if (tiles) refinementTransition.afterRender(tiles.visibleTiles, camera.matrixWorldInverse.elements, camera.projectionMatrix.elements);
     updateStatistics();
     if (!interacting && isTilesBusy()) {
       clearTimeout(refinePumpTimer);
@@ -184,7 +194,7 @@ function updateStatistics() {
   $('#draw-calls').textContent = formatCount(renderer.info.render.calls);
   $('#triangles').textContent = formatCount(geometry.triangles);
   if (tiles?.root) $('#loading-progress').style.width = ready ? '100%' : '72%';
-  if (!ready && boundsSphere && modelLoaded) {
+  if (!ready && boundsSphere && modelLoaded && renderer.info.render.triangles > 0) {
     ready = true;
     loadedMilliseconds = Math.round(performance.now() - loadStarted);
     $('#loading').hidden = true;
@@ -197,6 +207,8 @@ function updateStatistics() {
 }
 
 function beginInteraction() {
+  // Give a newly exposed region its coarse coverage before applying the cache fallback again.
+  if (tiles) tiles.loadAncestors = true;
   pointerInteracting = true;
   interacting = true;
   $('#orbit-reticle').hidden = false;
@@ -303,6 +315,7 @@ async function start() {
     renderer.toneMapping = THREE.NoToneMapping;
     renderer.domElement.style.touchAction = 'none';
     $('#three').appendChild(renderer.domElement);
+    refinementTransition = createRefinementTransition(renderer.domElement);
 
     const manager = new THREE.LoadingManager();
     const gltfLoader = new GLTFLoader(manager);
@@ -332,6 +345,7 @@ async function start() {
     scene.add(tiles.group);
     tiles.setCamera(camera);
     tiles.setResolutionFromRenderer(camera, renderer);
+    tiles.addEventListener('needs-update', requestRender);
     tiles.addEventListener('load-tile-set', requestRender);
     tiles.addEventListener('load-model', event => {
       modelLoaded = true;
@@ -403,6 +417,7 @@ window.addEventListener('beforeunload', () => {
   clearTimeout(interactionTimer);
   clearTimeout(refinePumpTimer);
   if (loadingPump) clearInterval(loadingPump);
+  refinementTransition?.dispose();
   controls?.dispose();
   tiles?.dispose();
   ktx2Loader?.dispose();

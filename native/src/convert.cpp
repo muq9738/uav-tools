@@ -1349,7 +1349,7 @@ Json convert(const Options& requested) {
         report["filesReused"]=resume->reused.size();
     }
     atomicJson(options.output/"conversion-report.json",report);
-    atomicJson(options.output/"tileset.json",{{"asset",{{"version","1.1"},{"generator",kAssetGenerator}}},{"geometricError",error},{"root",root}});
+    atomicJson(options.output/"tileset.json",{{"asset",{{"version","1.1"},{"generator",kAssetGenerator}}},{"geometricError",error},{"root",root}},-1);
     if(options.checkCancelled) options.checkCancelled();
     // 发布前只读完整性校验；暂停与续转也不能绕过资产门禁。
     validateStagedOutput(transaction.staging(),std::min(requestedThreads,hardwareThreads));

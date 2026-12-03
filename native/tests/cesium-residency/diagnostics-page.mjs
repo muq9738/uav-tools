@@ -180,7 +180,7 @@ function setCameraPose(poseSpec) {
   }
   const { yaw, pitch, ratio } = pose;
   const distance = ratio * manifest.camera.radius;
-  const target = C.Cartesian3.fromArray(manifest.camera.target);
+  const target = C.Cartesian3.fromArray(pose.target ?? manifest.camera.target);
   const local = new C.Cartesian3(
     target.x + Math.cos(yaw) * Math.cos(pitch) * distance,
     target.y + Math.sin(yaw) * Math.sin(pitch) * distance,
@@ -945,6 +945,85 @@ async function measureMotion(tileset, variantPrefix, loadStart, seconds) {
   }
 }
 
+// Stationary image samples are outside the moving-frame timing window. For each stop,
+// find the first frame in the last uninterrupted run matching its settled reference.
+async function measureFirstZoom(tileset, prefix, loadStart) {
+  const route = config.firstZoom;
+  const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+  const selected = () => tileset._selectedTiles.map(t => normalizeAssetUri(getTileRawUrl(t), prefix));
+  const probe = document.createElement('canvas');
+  probe.width = 128; probe.height = 96;
+  const ctx = probe.getContext('2d', { willReadFrequently: true });
+  const stops = [], moves = [];
+  const failed = [];
+  const removeFail = tileset.tileFailed.addEventListener(e => failed.push(e.message || e.url));
+  function render() {
+    if (failed.length || renderErrorText || document.hidden) throw new Error(`Invalid first-zoom run: ${failed.join(', ')} ${renderErrorText} hidden=${document.hidden}`);
+    renderSingleFrame();
+  }
+  async function hold(name, start, overview = false) {
+    let signature, matchSince, stable = 0;
+    let first = true;
+    while (performance.now() - start < 120000) {
+      if (!first || overview) { await nextFrame(); render(); }
+      first = false;
+      const presented = performance.now();
+      const { canvas } = scene;
+      if (overview) ctx.drawImage(canvas, 0, 0, probe.width, probe.height);
+      else ctx.drawImage(canvas, (canvas.width - probe.width) / 2, (canvas.height - probe.height) / 2,
+        probe.width, probe.height, 0, 0, probe.width, probe.height);
+      const pixels = ctx.getImageData(0, 0, probe.width, probe.height).data;
+      let hash = 2166136261, varied = false;
+      for (let i = 0; i < pixels.length; i++) {
+        hash = Math.imul(hash ^ pixels[i], 16777619);
+        if (pixels[i] !== pixels[i % 4]) varied = true;
+      }
+      if (hash !== signature) { signature = hash; matchSince = presented; stable = 0; }
+      stable = varied && tileset.tilesLoaded && selectedTexturesAreReady(tileset) ? stable + 1 : 0;
+      if (stable >= 8) {
+        stops.push({ name, startMs: start - loadStart, referenceHash: signature >>> 0, imageMatchMs: matchSince - start,
+          settledMs: presented - start, selectedUris: selected() });
+        return;
+      }
+    }
+    throw new Error(`First-zoom reference did not settle at ${name}`);
+  }
+  async function move(from, to, name) {
+    const intervals = [], longFrames = [];
+    let previous = await nextFrame(), start = previous;
+    let f = 0;
+    while (f < 1) {
+      const t = await nextFrame();
+      const interval = t - previous;
+      f = Math.min(1, (t - start) / 1500);
+      const lerp = (a, b) => a + (b - a) * f;
+      setCameraPose({ yaw: lerp(from.yaw, to.yaw), pitch: lerp(from.pitch, to.pitch), ratio: lerp(from.ratio, to.ratio),
+        target: from.target.map((a, i) => lerp(a, to.target[i])) });
+      const cameraSet = performance.now();
+      render(); intervals.push(interval);
+      if (interval >= 50) longFrames.push({ frameEndMs: t - loadStart, interval, selectedUris: selected() });
+      previous = t;
+      if (f === 1) {
+        moves.push({ name, startMs: start - loadStart, frameIntervalsMs: percentileSummary(intervals), longFrames });
+        return cameraSet;
+      }
+    }
+  }
+  try {
+    await hold('overview', loadStart, true);
+    let previous = route.overview;
+    for (const [name, pose] of [['roof', route.roof], ['neighbor', route.neighbor], ['revisit', route.roof]]) {
+      const cameraSet = await move(previous, pose, name);
+      await hold(name, cameraSet);
+      previous = pose;
+    }
+    const resources = performance.getEntriesByType('resource').filter(e => new URL(e.name).pathname.startsWith(prefix))
+      .map(e => ({ uri: normalizeAssetUri(e.name, prefix), startMs: e.startTime - loadStart, transferBytes: e.transferSize,
+        encodedBytes: e.encodedBodySize }));
+    return { route, latencyMs: 40, downloadBytesPerSecond: 5000000, stops, moves, resources };
+  } finally { removeFail(); }
+}
+
 window.runCesiumResidencyDiagnostics = async function runCesiumResidencyDiagnostics() {
   renderSingleFrame();
   if (scene.canvas.width !== job.width || scene.canvas.height !== job.height) {
@@ -1002,7 +1081,7 @@ window.runCesiumResidencyDiagnostics = async function runCesiumResidencyDiagnost
       : consumerTilesetOptions;
 
     const initialPoseName = job.poses[0] || 'near';
-    setCameraPose(initialPoseName);
+    setCameraPose(job.firstZoom ? config.firstZoom.overview : initialPoseName);
 
     const cumulativeTracker = createLifecycleTracker(variantPrefix);
     activeTracker = cumulativeTracker;
@@ -1017,8 +1096,9 @@ window.runCesiumResidencyDiagnostics = async function runCesiumResidencyDiagnost
       scene.primitives.add(tileset);
 
       const motion = job.motionSeconds ? await measureMotion(tileset, variantPrefix, loadStart, job.motionSeconds) : null;
+      const firstZoom = job.firstZoom ? await measureFirstZoom(tileset, variantPrefix, loadStart) : null;
       const poseSnapshots = [];
-      for (let pIdx = 0; pIdx < (job.motionSeconds ? 0 : job.poses.length); pIdx++) {
+      for (let pIdx = 0; pIdx < (job.motionSeconds || firstZoom ? 0 : job.poses.length); pIdx++) {
         const poseName = job.poses[pIdx];
         const poseValues = setCameraPose(poseName);
         const poseTracker = createLifecycleTracker(variantPrefix);
@@ -1167,6 +1247,7 @@ window.runCesiumResidencyDiagnostics = async function runCesiumResidencyDiagnost
           sse: cumulative.sse,
           totalFrames: cumulative.frameCount,
         },
+        ...(firstZoom ? { firstZoom } : {}),
         ...(motion ? { motion } : {}),
         poses: poseSnapshots,
       });
