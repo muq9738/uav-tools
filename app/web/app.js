@@ -68,8 +68,15 @@ function percent(job) {
 }
 
 const isVideo = job => job.spec.type === 'video-frames'
+const isPhoto = job => job.spec.type === 'photo-params'
+const jobKind = job => isPhoto(job) ? '图片补参' : isVideo(job) ? '视频抽帧' : '格式转换'
 
 function progressText(job) {
+  if (isPhoto(job)) {
+    if (job.state === 'succeeded') return `已处理 ${job.report?.summary?.total ?? 0} 张照片`
+    if (job.state === 'running' && job.progress?.total) return `已处理 ${job.progress.done} / ${job.progress.total} 张照片`
+    return stateLabel(job.state)
+  }
   if (isVideo(job)) {
     const { stage, done, total } = job.progress
     if (job.state === 'pausing') return '正在保存选帧进度'
@@ -170,7 +177,7 @@ function renderJobs() {
     name.title = job.spec.input
     const sub = document.createElement('div')
     sub.className = 'sub'
-    sub.textContent = (isVideo(job) ? '视频抽帧' : '格式转换') + ' · ' + new Date(job.createdAt).toLocaleString('zh-CN', { hour12: false })
+    sub.textContent = jobKind(job) + ' · ' + new Date(job.createdAt).toLocaleString('zh-CN', { hour12: false })
     nameCell.append(name, sub)
 
     const stateCell = document.createElement('td')
@@ -203,7 +210,7 @@ function renderJobs() {
     const ops = document.createElement('div')
     ops.className = 'ops'
     ops.append(...jobActions(job))
-    if (!isVideo(job) && job.state === 'succeeded') {
+    if (!job.spec.type && job.state === 'succeeded') {
       ops.append(linkButton(job.spec.preview ? '保真预览' : '预览', () => openPreview(job.id), 'preview-link'))
       if (job.spec.preview || job.report?.preview?.status === 'complete') ops.append(linkButton('轻量预览', () => openPreview(job.id, true), 'preview-link'))
     }
@@ -213,7 +220,7 @@ function renderJobs() {
         catch (error) { notify(error.message, true) }
       }))
     }
-    if (!isVideo(job)) ops.append(linkButton('正射影像', () => openDetail(job.id, 'orthophoto'), job.report?.orthophoto?.status === 'failed' ? 'danger' : ''))
+    if (!job.spec.type) ops.append(linkButton('正射影像', () => openDetail(job.id, 'orthophoto'), job.report?.orthophoto?.status === 'failed' ? 'danger' : ''))
     ops.append(linkButton('详情', () => openDetail(job.id)))
     opsCell.append(ops)
 
@@ -249,7 +256,7 @@ function linkButton(text, onClick, extra = '') {
 function jobActions(job) {
   const buttons = []
   if (state.config?.sidecar?.available && state.config.sidecar.pauseResume) {
-    if (['queued', 'running'].includes(job.state)) {
+    if (job.state === 'queued' || (job.state === 'running' && !isPhoto(job))) {
       buttons.push(linkButton('暂停', () => changeJob(job, 'pause')))
     } else if (job.state === 'paused') {
       buttons.push(linkButton('继续', () => changeJob(job, 'resume')))
@@ -330,6 +337,25 @@ setupVideoImport({ api, onSubmit(job) {
   openDetail(job.id)
   notify('视频抽帧任务已加入队列')
 } })
+
+$('#open-photos').onclick = () => {
+  $('#photo-status').textContent = ''
+  $('#photos-dialog').showModal()
+  $('#photo-input').focus()
+}
+$('#photo-form').onsubmit = async event => {
+  event.preventDefault()
+  const button = event.currentTarget.querySelector('[type=submit]')
+  button.disabled = true
+  try {
+    const spec = { type: 'photo-params', input: $('#photo-input').value.trim(), output: $('#photo-output').value.trim(), forceGimbal: $('#force-gimbal').checked }
+    const job = await api('/api/jobs', { method: 'POST', body: JSON.stringify(spec) })
+    $('#photos-dialog').close()
+    applyJob(job)
+    openDetail(job.id)
+  } catch (error) { $('#photo-status').textContent = error.message }
+  finally { button.disabled = false }
+}
 
 function openNewJob() {
   $('#form-message').textContent = ''
@@ -450,7 +476,7 @@ function orthophotoDetails(job) {
 }
 
 function renderDetail(job) {
-  $('#detail-kind').textContent = isVideo(job) ? '视频抽帧' : '格式转换'
+  $('#detail-kind').textContent = jobKind(job)
   if (state.detailView === 'orthophoto') {
     $('#detail-title').textContent = `正射影像 · ${taskName(job)}`
     $('#detail-body').replaceChildren(orthophotoDetails(job))
@@ -472,7 +498,7 @@ function renderDetail(job) {
   time.textContent = elapsed(job)
   status.append(badge, time)
   status.append(...jobActions(job))
-  if (!isVideo(job) && job.state === 'succeeded') {
+  if (!job.spec.type && job.state === 'succeeded') {
     status.append(linkButton(job.spec.preview ? '保真预览' : '预览模型', () => openPreview(job.id)))
     if (job.spec.preview || job.report?.preview?.status === 'complete') status.append(linkButton('轻量预览', () => openPreview(job.id, true)))
   }
@@ -524,6 +550,8 @@ function renderDetail(job) {
       ['导出照片', r.count + ' 张'], ['每张尺寸', r.width + ' × ' + r.height], ['带定位', r.positioned + ' 张'],
       ...(r.superResolution ? [['多帧超分', `${r.fused || 0} / ${r.count} 张使用了邻帧信息`]] : []),
       ['按目标选区评分', r.tracked + ' 张'], ['高程相对起飞点', r.relative + ' 张'],
+    ]) : isPhoto(job) ? detailFields([
+      ['照片', r.summary.total], ['已补云台角', r.summary.compensated], ['建模照片目录', r.photos], ['POS CSV', r.posCsvPath], ['明细报告', r.reportPath],
     ]) : reportGrid(r))
   }
   container.append(logSection(job))
@@ -814,6 +842,7 @@ async function bootstrap() {
   }
   try {
     state.config = await api('/api/config')
+    $('#open-photos').disabled = !state.config.sidecar?.photoParams
     $('#open-video').disabled = !state.config.videoAvailable
     $('#open-video').title = state.config.videoAvailable ? '' : '缺少随包 FFmpeg'
     $('#video-pick').hidden = !(state.config.videoPickerAvailable && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname))

@@ -1,4 +1,5 @@
 #include "native_tiles.hpp"
+#include "photo_params.hpp"
 #include <osg/Notify>
 #include <csignal>
 #include <iostream>
@@ -22,6 +23,12 @@ int runMain(int argc,char** argv) {
     try {
         if(argc==2 && std::string(argv[1])=="--capabilities") {
             nt::configureRuntime(nt::fs::u8path(argv[0]));std::cout<<nt::capabilities().dump()<<'\n';return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--photo-params") {
+            if (argc < 5 || argc > 6 || (argc == 6 && std::string(argv[5]) != "--force-gimbal"))
+                throw std::runtime_error("用法: --photo-params INPUT EMPTY_STAGE FINAL_OUTPUT [--force-gimbal]");
+            nt::photoParams(nt::fs::u8path(argv[2]), nt::fs::u8path(argv[3]), nt::fs::u8path(argv[4]), argc == 6);
+            return 0;
         }
         if(argc<3) {
             std::cout<<"用法: osgb-tiles INPUT OUTPUT [--threads N] [--memory-budget MIB] [--srs ENU:纬度,经度,高度] [--origin x,y,z] [--geometry raw|meshopt|draco] [--draco-speed 0|5|10] [--texture-format original|uastc|etc1s] [--embed-textures] [--texture-pixels] [--rebuild-top] [--top-seal-distance METERS] [--ortho-resolution METERS] [--preview] [--json-events] [--cancel-file PATH] [--checkpoint-dir PATH] [--pause-file PATH] [--resume]\n"

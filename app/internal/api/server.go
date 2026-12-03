@@ -263,6 +263,9 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) submit(spec jobs.Spec) (jobs.Job, error) {
+	if spec.Type == jobs.PhotoParams && !s.options.Runner.Features().PhotoParams {
+		return jobs.Job{}, errors.New("当前转换器不支持图片补参")
+	}
 	if spec.Type == jobs.VideoFrames && s.options.FFmpeg == "" {
 		return jobs.Job{}, errors.New("视频抽帧需要随包 FFmpeg")
 	}

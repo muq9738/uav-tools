@@ -71,4 +71,18 @@ SSE 含 state/progress/log 等通知及任务快照，连接在 paused 时保持
 
 选帧阶段 `progress.stage=select`，`done` 是目前选中的帧数，导出阶段 `stage=export`，`total` 是待导出的照片数。暂停时保存跟踪状态与已选帧，继续后从已保存的选帧位置恢复。导出阶段暂停后会重新编码本次选定的帧。成功后的 `report` 包含 `photos`（输出目录）、`count`、`width`、`height`、`positioned`、`tracked` 和 `relative`。其中后三项分别统计带定位、按目标选区评分和使用相对高程的照片数量。
 
+## Photo metadata preparation
+
+Desktop and HTTP(S) clients share the same queue. Check `sidecar.photoParams` in `GET /api/config` before submitting a job to `POST /api/jobs`. Supply a source photo directory and a separate output directory that is empty or does not yet exist. Both paths must be accessible to the server.
+
+```json
+{"type":"photo-params","input":"D:/flight/originals","output":"D:/flight/prepared","forceGimbal":false}
+```
+
+Clients using `POST /task/create` can set `options.type` to `photo-params`, provide `options.inputPath` and `options.outputPath`, and optionally set `options.settings.forceGimbal`. Both endpoints return HTTP 201 and a job ID. Poll `GET /api/jobs/{id}` until the job succeeds before consuming the report. Queued jobs can be paused and running jobs can be canceled. The output directory is published after the batch completes.
+
+The native processor reads JPG, JPEG, and MPO files recursively. By default, it checks the first photo in sorted order for supported camera metadata, flight attitude, and three zero gimbal angles to decide whether to apply corrections to the batch. `forceGimbal` bypasses the first-photo check. Each photo still requires supported attitude metadata. Existing nonzero angles are preserved. Missing or zero pitch defaults to −90°, roll to 0°, and yaw to flight yaw when available, otherwise 0°.
+
+The successful job report contains `photos`, the prepared photo directory with its source hierarchy preserved, `posCsvPath`, the WGS84 `POS_residual_of_camera.csv`, and `reportPath`, the per-photo `uav-report.json`. `summary.compensated` counts photos whose gimbal fields were written. To prepare video for reconstruction, submit a `video-frames` job first, pass its photo directory to `photo-params`, then pass the prepared photos to the reconstruction worker.
+
 App/native 的事件、取消和分发合同见 [NATIVE-CONTRACT](NATIVE-CONTRACT.md)。

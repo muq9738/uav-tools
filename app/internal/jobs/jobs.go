@@ -42,10 +42,12 @@ func (s State) Terminal() bool {
 }
 
 const VideoFrames = "video-frames"
+const PhotoParams = "photo-params"
 
 // Spec describes a conversion (the default) or a video frame extraction.
 type Spec struct {
 	Type            string              `json:"type,omitempty"`
+	ForceGimbal     bool                `json:"forceGimbal,omitempty"`
 	SuperResolution bool                `json:"superResolution,omitempty"`
 	Region          *videoframes.Region `json:"region,omitempty"`
 	Name            string              `json:"name,omitempty"`
@@ -381,6 +383,10 @@ func (m *Manager) Pause(id string) error {
 		rec.job.Progress.Stage = "paused"
 		text = "任务已暂停（排队中，未启动新的转换进程）"
 	case StateRunning:
+		if rec.job.Spec.Type == PhotoParams {
+			m.mu.Unlock()
+			return errors.New("图片补参仅支持排队时暂停，运行中可取消")
+		}
 		rec.job.State = StatePausing
 	case StatePausing, StatePaused:
 		m.mu.Unlock()
@@ -930,6 +936,22 @@ func readLogFile(path string) ([]Line, error) {
 	return lines, nil
 }
 
+// Resolve existing ancestors before checking that staging and input cannot overlap.
+func resolveOutputPath(path string) (string, error) {
+	_, err := os.Lstat(path)
+	if err == nil {
+		return filepath.EvalSymlinks(path)
+	}
+	if !os.IsNotExist(err) || filepath.Dir(path) == path {
+		return "", err
+	}
+	parent, err := resolveOutputPath(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(path)), nil
+}
+
 func normalize(spec Spec) (Spec, error) {
 	if strings.TrimSpace(spec.Input) == "" {
 		return Spec{}, errors.New("缺少输入目录")
@@ -944,6 +966,41 @@ func normalize(spec Spec) (Spec, error) {
 	output, err := filepath.Abs(spec.Output)
 	if err != nil {
 		return Spec{}, err
+	}
+	if spec.Type == PhotoParams {
+		if spec.Region != nil || spec.SuperResolution || spec.Overwrite {
+			return Spec{}, errors.New("图片补参不接受选区、超分或覆盖选项")
+		}
+		input, err = filepath.EvalSymlinks(input)
+		if err != nil {
+			return Spec{}, err
+		}
+		info, err := os.Stat(input)
+		if err != nil || !info.IsDir() {
+			return Spec{}, errors.New("图片输入必须是目录")
+		}
+		output, err = resolveOutputPath(output)
+		if err != nil {
+			return Spec{}, err
+		}
+		if pathsOverlap(input, output) || filepath.Dir(output) == output {
+			return Spec{}, errors.New("请使用独立的补参输出目录")
+		}
+		entries, err := os.ReadDir(output)
+		if err != nil && !os.IsNotExist(err) {
+			return Spec{}, err
+		}
+		if len(entries) != 0 {
+			return Spec{}, errors.New("补参输出目录必须为空或尚不存在")
+		}
+		spec.Input, spec.Output = input, output
+		if strings.TrimSpace(spec.Name) == "" {
+			spec.Name = filepath.Base(input)
+		}
+		return spec, nil
+	}
+	if spec.ForceGimbal {
+		return Spec{}, errors.New("forceGimbal 仅适用于图片补参")
 	}
 	if spec.Type == VideoFrames {
 		if !videoframes.ValidInput(input) {

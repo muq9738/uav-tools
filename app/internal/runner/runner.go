@@ -52,6 +52,7 @@ type Features struct {
 	GeometryFormats []string `json:"geometryFormats"`
 	TextureFormats  []string `json:"textureFormats"`
 	EmbedTextures   bool     `json:"embedTextures"`
+	PhotoParams     bool     `json:"photoParams,omitempty"`
 	ProtocolVersion int      `json:"protocolVersion"`
 	Version         string   `json:"version"`
 	Defaults        Defaults `json:"defaults"`
@@ -179,6 +180,9 @@ func (e *Exec) extractVideo(ctx context.Context, spec jobs.Spec, control jobs.Co
 }
 
 func (e *Exec) Convert(ctx context.Context, spec jobs.Spec, control jobs.Control, sink jobs.Sink) (jobs.Result, error) {
+	if spec.Type == jobs.PhotoParams {
+		return e.photoParams(ctx, spec, sink)
+	}
 	if spec.Type == jobs.VideoFrames {
 		return e.extractVideo(ctx, spec, control, sink)
 	}

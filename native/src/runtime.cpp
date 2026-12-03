@@ -21,7 +21,7 @@ namespace nt {
 Json capabilities() {
     Options defaults;
     return {{"name","osgb-tiles"},{"version",kReleaseVersion},{"protocolVersion",1},
-        {"jsonEvents",true},{"cancelFile",true},{"pauseResume",true},{"rebuildTop",true},{"topSealDistance",true},{"topAlgorithm","ancestor-rebuild-v1"},
+        {"photoParams",true},{"jsonEvents",true},{"cancelFile",true},{"pauseResume",true},{"rebuildTop",true},{"topSealDistance",true},{"topAlgorithm","ancestor-rebuild-v1"},
         {"preview",true},{"previewAlgorithm","mesh-preview-v2"},{"previewDefaults",{{"streamingLod",true},{"geometry","meshopt+quantized"},{"texture","original"}}},
         {"geometryFormats",{"raw","meshopt","draco"}},{"textureFormats",{"original","uastc","etc1s"}},{"embedTextures",true},
         {"dracoSpeeds",{0,5,10}},{"codecs",{{"draco","1.5.7"},{"basisUniversal","1.16.4"}}},

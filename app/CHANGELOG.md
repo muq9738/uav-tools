@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.6.21
+
+- Prepare photo metadata from the desktop or over HTTP(S). Jobs read JPEG and MPO files, apply eligible gimbal corrections, and save the prepared photos in a separate directory.
+- Export a WGS84 camera position CSV and a per-photo JSON report. Frame extraction and photo preparation can run in sequence before reconstruction.
+
 ## 0.6.20
 
 - Let the full-detail viewer follow the display refresh rate during camera movement and render on demand at rest. Existing tilesets can use the updated viewer immediately.

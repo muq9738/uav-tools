@@ -40,6 +40,7 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3Z"/></svg>
           <span>视频抽帧</span>
         </button>
+        <button class="nav-item" id="open-photos" disabled><span>图片补参</span></button>
       </div>
     </nav>
 
@@ -117,6 +118,18 @@
     </section>
   </main>
 </div>
+
+<dialog id="photos-dialog" class="dialog" aria-labelledby="photos-title">
+  <div class="dialog-head"><h2 id="photos-title">图片补参</h2><button class="close" data-close="photos-dialog" aria-label="关闭">×</button></div>
+  <form id="photo-form">
+    <div class="form-content">
+      <div class="field"><label for="photo-input">原照片目录</label><div class="row"><input required id="photo-input" placeholder="JPEG / MPO 照片目录"><button type="button" class="secondary pick" data-target="photo-input" hidden>选择目录</button></div></div>
+      <div class="field"><label for="photo-output">输出目录</label><div class="row"><input required id="photo-output" placeholder="用于保存照片、POS 和报告的空目录"><button type="button" class="secondary pick" data-target="photo-output" hidden>选择目录</button></div></div>
+      <div class="field"><label for="force-gimbal"><input type="checkbox" id="force-gimbal"> 强制补偿云台角</label></div>
+    </div>
+    <div class="dialog-foot"><span id="photo-status" class="message" role="status"></span><button class="primary" type="submit">加入队列</button></div>
+  </form>
+</dialog>
 
 <dialog id="video-dialog" class="dialog" aria-labelledby="video-title">
   <div class="dialog-head"><h2 id="video-title">视频抽帧</h2><button class="close" data-close="video-dialog" aria-label="关闭">×</button></div>

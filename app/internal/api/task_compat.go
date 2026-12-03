@@ -26,6 +26,7 @@ type compatTaskOptions struct {
 }
 
 type compatTaskSettings struct {
+	ForceGimbal            bool                `json:"forceGimbal"`
 	SuperResolution        bool                `json:"superResolution"`
 	Region                 *videoframes.Region `json:"region"`
 	SRS                    string              `json:"srs"`
@@ -54,7 +55,7 @@ func (s *Server) handleCompatCreateTask(w http.ResponseWriter, r *http.Request) 
 	}
 	opts := request.Options
 	kind := strings.TrimSpace(opts.Type)
-	if kind != "" && !strings.EqualFold(kind, "TiltModelSlicing") && !strings.EqualFold(kind, jobs.VideoFrames) {
+	if kind != "" && !strings.EqualFold(kind, "TiltModelSlicing") && !strings.EqualFold(kind, jobs.VideoFrames) && !strings.EqualFold(kind, jobs.PhotoParams) {
 		writeError(w, http.StatusBadRequest, "不支持的任务类型："+opts.Type)
 		return
 	}
@@ -74,8 +75,9 @@ func (s *Server) handleCompatCreateTask(w http.ResponseWriter, r *http.Request) 
 
 func mapCompatToSpec(opts compatTaskOptions) jobs.Spec {
 	settings := opts.Settings
-	if strings.EqualFold(strings.TrimSpace(opts.Type), jobs.VideoFrames) {
-		return jobs.Spec{Type: jobs.VideoFrames, Name: opts.Name, Input: strings.TrimSpace(opts.InputPath), Output: strings.TrimSpace(opts.OutputPath), Region: settings.Region, SuperResolution: settings.SuperResolution, Overwrite: settings.Overwrite != nil && *settings.Overwrite}
+	kind := strings.ToLower(strings.TrimSpace(opts.Type))
+	if kind == jobs.VideoFrames || kind == jobs.PhotoParams {
+		return jobs.Spec{Type: kind, ForceGimbal: settings.ForceGimbal, Name: opts.Name, Input: strings.TrimSpace(opts.InputPath), Output: strings.TrimSpace(opts.OutputPath), Region: settings.Region, SuperResolution: settings.SuperResolution, Overwrite: settings.Overwrite != nil && *settings.Overwrite}
 	}
 
 	// 默认采用 Draco 压缩 + GLB 内嵌原始贴图 + 同步生成轻量预览，并允许清空覆盖已有输出目录，
