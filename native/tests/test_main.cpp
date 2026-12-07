@@ -145,6 +145,19 @@ int main(int argc,char** argv) {
         // with unassociated color preserved (no dark halo).
         require(at(25,25,3)>0 && at(25,25,3)<255 && at(25,25,0)==255 && at(25,25,1)==64 && at(25,25,2)==32,
                 "2x2 SSAA diagonal edge anti-aliasing without dark halo");checks++;
+        auto shifted=new osg::MatrixTransform(osg::Matrixd::translate(20,20,0));
+        shifted->addChild(triangle());
+        writeNode(shifted,temp/"sparse/far.osgb");writeNode(triangle(),temp/"sparse/near.osgb");
+        auto sparse=local;sparse.input=temp/"sparse";sparse.output=temp/"out-sparse";
+        const auto sparseOrtho=convert(sparse).at("orthophoto");
+        require(sparseOrtho.at("width")==1050 && sparseOrtho.at("height")==1050,"Separated triangle extent");
+        auto sparsePixels=tiffPixels(sparse.output/sparseOrtho.at("uri").get<std::string>());
+        Bytes expectedSparse(1050*1050*4);
+        for (int y=0;y<50;++y) {
+            std::copy_n(pixels.data()+y*50*4,50*4,expectedSparse.data()+((1000+y)*1050)*4);
+            std::copy_n(pixels.data()+y*50*4,50*4,expectedSparse.data()+(y*1050+1000)*4);
+        }
+        require(sparsePixels==expectedSparse,"Sparse TIFF reproduces both triangles and all transparent pixels");checks++;
         auto explicitRes=local;explicitRes.output=temp/"out-local-5cm";explicitRes.orthoResolutionMeters=0.05;
         const auto ortho5cm=convert(explicitRes).at("orthophoto");
         require(ortho5cm.at("width")==20 && ortho5cm.at("height")==20 && ortho5cm.at("metersPerPixel")==0.05,

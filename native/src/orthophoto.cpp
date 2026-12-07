@@ -23,7 +23,6 @@ constexpr double singleHouseResolution = 0.02;
 constexpr double largeSceneResolution = 0.05;
 constexpr double singleHouseMaxSpanMeters = 300.0;
 constexpr int ssaaFactor = 2;
-constexpr int orthoTileSize = 256;
 using Positions = std::vector<osg::Vec3d>;
 
 double chooseResolution(const osg::BoundingBoxd& extent, double requested) {
@@ -119,7 +118,7 @@ int dimension(double span,double resolution) {
 }
 
 struct Strip {
-    int width,first,rows;
+    int width,first,rows,left;
     Bytes rgba;
     std::vector<double> depth;
 };
@@ -242,12 +241,12 @@ void draw(Strip& strip,const RasterMesh& mesh,const Face& face,int first,int end
     const double minY=std::min({p.y(),q.y(),r.y()}), maxY=std::max({p.y(),q.y(),r.y()});
     if (maxY<first || minY>=end) return;
     const double minX=std::min({p.x(),q.x(),r.x()}), maxX=std::max({p.x(),q.x(),r.x()});
-    if (maxX<0 || minX>=strip.width) return;
+    if (maxX<strip.left || minX>=strip.left+strip.width) return;
     const double dx=q.x()-p.x(),dy=q.y()-p.y(),ex=r.x()-p.x(),ey=r.y()-p.y();
     const double area=dx*ey-dy*ex;
     if (area==0 || (area>0 && mesh.cull)) return;
-    const int left=std::max(0,int(std::floor(minX)));
-    const int right=std::min(strip.width-1,int(std::ceil(maxX)));
+    const int left=std::max(strip.left,int(std::floor(minX)));
+    const int right=std::min(strip.left+strip.width-1,int(std::ceil(maxX)));
     const int top=std::max(first,int(std::floor(minY)));
     const int bottom=std::min(end-1,int(std::ceil(maxY)));
     if (top>bottom || left>right) return;
@@ -304,7 +303,7 @@ void draw(Strip& strip,const RasterMesh& mesh,const Face& face,int first,int end
             const double rx=x+.5-p.x();
             const double v=(rx*ey-ry*ex)*invArea, w=(dx*ry-dy*rx)*invArea, u=1-v-w;
             if (u < -1e-10 || v < -1e-10 || w < -1e-10) continue;
-            const std::size_t i=rowBase+x;
+            const std::size_t i=rowBase+(x-strip.left);
             const double z=u*p.z()+v*q.z()+w*r.z();
             if (z<=strip.depth[i]) continue;
             auto color=ca*u+cb*v+cc*w;
@@ -461,23 +460,23 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
     const double resolution=chooseResolution(extent,options.orthoResolutionMeters);
     const double subResolution=resolution/ssaaFactor;
     const int width=dimension(extent.xMax()-extent.xMin(),resolution),height=dimension(extent.yMax()-extent.yMin(),resolution);
-    const int subWidth=width*ssaaFactor;
     for (auto& source:sources) for (auto& mesh:source.cached) toPixels(mesh,extent,subResolution);
     const auto stripBudget=std::max<std::uint64_t>(budget-(initialCacheBudget-cacheLeft),1ULL<<20);
-    const auto bytesPerOutputRow=std::uint64_t(subWidth)*ssaaFactor*(sizeof(double)+4);
-    const int band=static_cast<int>(std::clamp<std::uint64_t>(stripBudget/std::max<std::uint64_t>(1,bytesPerOutputRow),1,1024));
     fs::create_directories((options.output/orthoTiffPath).parent_path());
     const std::size_t uncachedBatchLimit=std::clamp<std::size_t>(decodeWorkers*2,1,32);
-    Bytes resolvedRow(std::size_t(width)*4);
-    writeOrthophotoTiff(options.output/orthoTiffPath,width,height,extent.xMin(),extent.yMax(),resolution,epsg,[&](const auto& writeRow) {
-        for (int first=0;first<height;) {
+    const bool tiled=width>=orthoTileSize && height>=orthoTileSize;
+    auto renderWindow=[&](int left,int top,int cols,int windowRows,const OrthoWindowWriter& writeWindow) {
+        const int subWidth=cols*ssaaFactor;
+        const auto bytesPerOutputRow=std::uint64_t(subWidth)*ssaaFactor*(sizeof(double)+4);
+        const int band=static_cast<int>(std::clamp<std::uint64_t>(stripBudget/bytesPerOutputRow,1,1024));
+        Bytes rgba(std::size_t(cols)*windowRows*4);
+        for (int first=top;first<top+windowRows;) {
             if (options.checkCancelled) options.checkCancelled();
-            int rows=std::min(band,height-first);
+            int rows=std::min(band,top+windowRows-first);
             int subRows=rows*ssaaFactor;
-            Strip strip{subWidth,first*ssaaFactor,subRows,{},{}};
+            Strip strip{subWidth,first*ssaaFactor,subRows,left*ssaaFactor,{},{}};
             std::size_t samples=std::size_t(subRows)*subWidth;
             strip.rgba.resize(samples*4); strip.depth.assign(samples,-std::numeric_limits<double>::infinity());
-            if (options.event) options.event({{"type","progress"},{"stage","orthophoto"},{"done",first},{"total",height},{"unit","rows"}});
             std::vector<const RasterMesh*> batch;
             std::vector<const Source*> pendingUncached;
             auto flushUncached=[&] {
@@ -534,7 +533,8 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
                 pendingUncached.clear();
             };
             for (const auto& source:sources) {
-                if (source.bounds.yMax()<extent.yMax()-(first+rows)*resolution || source.bounds.yMin()>extent.yMax()-first*resolution) continue;
+                if (source.bounds.xMax()<extent.xMin()+left*resolution || source.bounds.xMin()>extent.xMin()+(left+cols)*resolution ||
+                    source.bounds.yMax()<extent.yMax()-(first+rows)*resolution || source.bounds.yMin()>extent.yMax()-first*resolution) continue;
                 if (options.checkCancelled) options.checkCancelled();
                 if (!source.cached.empty()) {
                     flushUncached();
@@ -551,13 +551,13 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
             for (int y=0;y<rows;++y) {
                 const unsigned char* r0=strip.rgba.data()+std::size_t(y*ssaaFactor)*subWidth*4;
                 const unsigned char* r1=strip.rgba.data()+std::size_t(y*ssaaFactor+1)*subWidth*4;
-                for (int x=0;x<width;++x) {
+                for (int x=0;x<cols;++x) {
                     const unsigned char* s0=r0+std::size_t(x*ssaaFactor)*4;
                     const unsigned char* s1=r0+std::size_t(x*ssaaFactor+1)*4;
                     const unsigned char* s2=r1+std::size_t(x*ssaaFactor)*4;
                     const unsigned char* s3=r1+std::size_t(x*ssaaFactor+1)*4;
                     const unsigned sumA=unsigned(s0[3])+s1[3]+s2[3]+s3[3];
-                    unsigned char* dst=resolvedRow.data()+std::size_t(x)*4;
+                    unsigned char* dst=rgba.data()+(std::size_t(first-top+y)*cols+x)*4;
                     if (sumA==0) {
                         dst[0]=dst[1]=dst[2]=dst[3]=0;
                     } else {
@@ -569,9 +569,42 @@ Json buildOrthophoto(const Json& root,const Json& records,const osg::BoundingBox
                         dst[3]=static_cast<unsigned char>((sumA+2)/4);
                     }
                 }
-                writeRow(resolvedRow.data());
             }
             first+=rows;
+        }
+        writeWindow(left,top,cols,windowRows,rgba);
+    };
+    writeOrthophotoTiff(options.output/orthoTiffPath,width,height,extent.xMin(),extent.yMax(),resolution,epsg,[&](const auto& writeWindow) {
+        // Leave the rasterizer in global pixel coordinates for identical edge and depth tests.
+        const int rowsPerWindow=tiled ? orthoTileSize :
+            std::clamp<int>((8ULL<<20)/(std::size_t(width)*4),1,orthoTileSize);
+        for (int top=0;top<height;) {
+            if (options.checkCancelled) options.checkCancelled();
+            if (options.event) options.event({{"type","progress"},{"stage","orthophoto"},{"done",top},{"total",height},{"unit","rows"}});
+            const int rows=std::min(height-top,rowsPerWindow);
+            if (!tiled) renderWindow(0,top,width,rows,writeWindow);
+            else {
+                std::vector<std::pair<int,int>> spans;
+                for (const auto& source:sources) {
+                    const auto& box=source.bounds;
+                    if (!box.valid() || box.yMax()<extent.yMax()-(top+rows)*resolution || box.yMin()>extent.yMax()-top*resolution) continue;
+                    const int first=std::clamp(int((box.xMin()-extent.xMin())/resolution),0,width-1)/orthoTileSize;
+                    const int last=std::clamp(int((box.xMax()-extent.xMin())/resolution),0,width-1)/orthoTileSize;
+                    spans.emplace_back(first,last+1);
+                }
+                std::sort(spans.begin(),spans.end());
+                for (std::size_t i=0;i<spans.size();) {
+                    auto [first,end]=spans[i++];
+                    while (i<spans.size() && spans[i].first<=end) end=std::max(end,spans[i++].second);
+                    // Bound the working set even when the entire survey row is occupied.
+                    for (int tile=first;tile<end;tile+=16) {
+                        const int left=tile*orthoTileSize;
+                        const int right=std::min(width,std::min(tile+16,end)*orthoTileSize);
+                        renderWindow(left,top,right-left,rows,writeWindow);
+                    }
+                }
+            }
+            top+=rows;
         }
     });
     if (options.event) options.event({{"type","progress"},{"stage","orthophoto"},{"done",height},{"total",height},{"unit","rows"}});

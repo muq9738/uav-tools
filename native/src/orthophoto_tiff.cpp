@@ -6,7 +6,7 @@
 
 namespace nt {
 void writeOrthophotoTiff(const fs::path& file,int width,int height,double west,double north,
-                         double resolution,int epsg,const OrthoRowProducer& produce) {
+                         double resolution,int epsg,const OrthoWindowProducer& produce) {
     // Reserve room for Deflate expansion and tile directories in classic TIFF.
     const char* mode=std::uint64_t(width)*height >= (1ULL<<29) ? "w8" : "w";
 #ifdef _WIN32
@@ -19,7 +19,7 @@ void writeOrthophotoTiff(const fs::path& file,int width,int height,double west,d
     auto set=[&](uint32_t tag,auto... values) {
         if (!TIFFSetField(tif.get(),tag,values...)) throw std::runtime_error("Cannot write TIFF tag "+std::to_string(tag));
     };
-    constexpr uint32_t tileSize=256;
+    constexpr uint32_t tileSize=orthoTileSize;
     const bool tiled=width>=static_cast<int>(tileSize) && height>=static_cast<int>(tileSize);
     set(TIFFTAG_IMAGEWIDTH,width);
     set(TIFFTAG_IMAGELENGTH,height);
@@ -64,79 +64,42 @@ void writeOrthophotoTiff(const fs::path& file,int width,int height,double west,d
         set(keysTag,20,keys);
     }
 
-    if (!tiled) {
-        uint32_t row=0;
-        produce([&](unsigned char* bytes) {
-            if (TIFFWriteScanline(tif.get(),bytes,row++,0)<0) throw std::runtime_error("Cannot write orthophoto scanline");
-        });
-        if (row!=static_cast<uint32_t>(height) || !TIFFWriteDirectory(tif.get())) throw std::runtime_error("Cannot finish orthophoto TIFF");
-        return;
-    }
-
-    const auto rowBytes=std::size_t(width)*4;
-    const auto tileRowBytes=std::size_t(tileSize)*4;
-    const auto tileBytes=tileRowBytes*tileSize;
-    const uint32_t tilesAcross=(static_cast<uint32_t>(width)+tileSize-1)/tileSize;
-    const uint32_t bufferRows=std::min<uint32_t>(tileSize,static_cast<uint32_t>(height));
-    Bytes bandBuffer(rowBytes*bufferRows,0);
-    Bytes tileBuffer(tileBytes,0);
-    Bytes emptyEncoded;
-    bool reuseEmpty=true;
-
-    auto flushTileBand=[&](uint32_t tileRow,uint32_t filledRows) {
-        const uint32_t y0=tileRow*tileSize;
-        for (uint32_t tx=0;tx<tilesAcross;++tx) {
-            const uint32_t x0=tx*tileSize;
-            const uint32_t copyW=std::min<uint32_t>(tileSize,static_cast<uint32_t>(width)-x0);
-            const std::size_t copyBytes=std::size_t(copyW)*4;
-            bool anyNonZero=false;
-            for (uint32_t ty=0;ty<filledRows && !anyNonZero;++ty) {
-                const unsigned char* src=bandBuffer.data()+std::size_t(ty)*rowBytes+std::size_t(x0)*4;
-                for (std::size_t k=0;k<copyBytes;++k) if (src[k]) { anyNonZero=true; break; }
+    Bytes tile(tileSize*tileSize*4);
+    uint32_t row=0;
+    produce([&](int x,int y,int w,int h,Bytes& rgba) {
+        if (!tiled) {
+            for (int i=0;i<h;++i) {
+                if (TIFFWriteScanline(tif.get(),rgba.data()+std::size_t(i)*w*4,row++,0)<0)
+                    throw std::runtime_error("Cannot write orthophoto scanline");
             }
-            const ttile_t tileIndex=TIFFComputeTile(tif.get(),x0,y0,0,0);
-            if (!anyNonZero && reuseEmpty && !emptyEncoded.empty()) {
-                if (TIFFWriteRawTile(tif.get(),tileIndex,emptyEncoded.data(),emptyEncoded.size())!=static_cast<tmsize_t>(emptyEncoded.size()))
-                    throw std::runtime_error("Cannot write repeated empty orthophoto tile");
-                continue;
-            }
-            if (!anyNonZero) {
-                std::fill(tileBuffer.begin(),tileBuffer.end(),0);
-                if (TIFFWriteEncodedTile(tif.get(),tileIndex,tileBuffer.data(),tileBytes)<0)
-                    throw std::runtime_error("Cannot write empty orthophoto tile");
-                if (reuseEmpty) {
-                    if (!TIFFFlushData(tif.get())) throw std::runtime_error("Cannot flush orthophoto tile");
-                    const auto size=TIFFGetStrileByteCount(tif.get(),tileIndex);
-                    if (size && size<=tileBytes+tileBytes/2+256) {
-                        emptyEncoded.resize(size);
-                        if (TIFFReadRawTile(tif.get(),tileIndex,emptyEncoded.data(),size)!=static_cast<tmsize_t>(size))
-                            emptyEncoded.clear();
-                    }
-                    reuseEmpty=!emptyEncoded.empty();
-                }
-                continue;
-            }
-            if (copyW<tileSize || filledRows<tileSize) std::fill(tileBuffer.begin(),tileBuffer.end(),0);
-            for (uint32_t ty=0;ty<filledRows;++ty) {
-                const unsigned char* src=bandBuffer.data()+std::size_t(ty)*rowBytes+std::size_t(x0)*4;
-                std::memcpy(tileBuffer.data()+std::size_t(ty)*tileRowBytes,src,copyBytes);
-            }
-            if (TIFFWriteEncodedTile(tif.get(),tileIndex,tileBuffer.data(),tileBytes)<0)
-                throw std::runtime_error("Cannot write orthophoto tile");
+            return;
         }
-    };
-
-    uint32_t row=0,buffered=0,tileRow=0;
-    produce([&](unsigned char* bytes) {
-        if (row>=static_cast<uint32_t>(height)) throw std::runtime_error("Too many orthophoto scanlines");
-        std::memcpy(bandBuffer.data()+std::size_t(buffered)*rowBytes,bytes,rowBytes);
-        ++row;
-        ++buffered;
-        if (buffered==tileSize || row==static_cast<uint32_t>(height)) {
-            flushTileBand(tileRow++,buffered);
-            buffered=0;
+        for (int dx=0;dx<w;dx+=tileSize) {
+            const int cols=std::min<int>(tileSize,w-dx);
+            if (cols!=tileSize || h!=tileSize) std::fill(tile.begin(),tile.end(),0);
+            for (int i=0;i<h;++i)
+                std::memcpy(tile.data()+std::size_t(i)*tileSize*4,rgba.data()+(std::size_t(i)*w+dx)*4,cols*4);
+            if (TIFFWriteTile(tif.get(),tile.data(),x+dx,y,0,0)<0) throw std::runtime_error("Cannot write orthophoto tile");
         }
     });
-    if (row!=static_cast<uint32_t>(height) || !TIFFWriteDirectory(tif.get())) throw std::runtime_error("Cannot finish orthophoto TIFF");
+    if (tiled) {
+        // Give every uncovered tile a real Deflate stream, including for readers
+        // that do not implement GDAL's implicit all-zero tile convention.
+        uint64_t *offsets=nullptr,*counts=nullptr;
+        if (!TIFFGetField(tif.get(),TIFFTAG_TILEBYTECOUNTS,&counts) || !counts)
+            throw std::runtime_error("Cannot read orthophoto tile directory");
+        const auto n=TIFFNumberOfTiles(tif.get());
+        auto empty=std::find(counts,counts+n,uint64_t(0))-counts;
+        if (empty<n) {
+            std::fill(tile.begin(),tile.end(),0);
+            if (TIFFWriteEncodedTile(tif.get(),empty,tile.data(),tile.size())<0 || !TIFFFlushData(tif.get()) ||
+                !TIFFGetField(tif.get(),TIFFTAG_TILEOFFSETS,&offsets) || !TIFFGetField(tif.get(),TIFFTAG_TILEBYTECOUNTS,&counts))
+                throw std::runtime_error("Cannot store transparent orthophoto tile");
+            for (ttile_t i=0;i<n;++i) if (!counts[i]) {
+                offsets[i]=offsets[empty]; counts[i]=counts[empty];
+            }
+        }
+    } else if (row!=static_cast<uint32_t>(height)) throw std::runtime_error("Incomplete orthophoto scanlines");
+    if (!TIFFWriteDirectory(tif.get())) throw std::runtime_error("Cannot finish orthophoto TIFF");
 }
 }
