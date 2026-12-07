@@ -1,5 +1,9 @@
 # 更新日志
 
+## 0.6.23
+
+- Skip rasterization of empty orthophoto tiles in widely separated surveys while preserving the full extent, resolution, and pixel values.
+
 ## 0.6.21
 
 - Prepare photo metadata from the desktop or over HTTP(S). Jobs read JPEG and MPO files, apply eligible gimbal corrections, and save the prepared photos in a separate directory.
