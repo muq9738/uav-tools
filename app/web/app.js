@@ -1,6 +1,7 @@
 // 界面逻辑：任务表格、添加弹窗、详情弹窗、简化日志与事件流。
 // 无构建依赖，桌面窗口与浏览器共用。
 
+import { setupCertificateSettings } from './certificate-settings.js'
 import { setupVideoImport } from './video-import.js'
 
 const token = new URLSearchParams(location.search).get('token') || sessionStorage.getItem('token') || ''
@@ -8,6 +9,7 @@ if (token) sessionStorage.setItem('token', token)
 
 const state = {
   config: null,
+  view: location.hash === '#settings' ? 'settings' : 'tasks',
   jobs: [],
   search: '',
   pending: new Set(),
@@ -69,7 +71,14 @@ function percent(job) {
 
 const isVideo = job => job.spec.type === 'video-frames'
 const isPhoto = job => job.spec.type === 'photo-params'
-const jobKind = job => isPhoto(job) ? '图片补参' : isVideo(job) ? '视频抽帧' : '格式转换'
+const queueOf = job => job.spec.type || 'conversions'
+const jobPath = job => `/api/${queueOf(job)}/jobs/${encodeURIComponent(job.id)}`
+const tools = {
+  conversions: {title:'格式转换', create:'新建转换', available: cfg => cfg?.sidecar?.available, open: openNewJob},
+  'video-frames': {title:'视频抽帧', create:'新建抽帧', available: cfg => cfg?.videoAvailable, open: () => openVideo()},
+  'photo-params': {title:'图片补参', create:'新建补参', available: cfg => cfg?.sidecar?.photoParams, open: openPhotos},
+}
+const jobKind = job => tools[queueOf(job)].title
 
 function progressText(job) {
   if (isPhoto(job)) {
@@ -216,7 +225,7 @@ function renderJobs() {
     }
     if (state.config?.revealAvailable && job.state === 'succeeded') {
       ops.append(linkButton('打开目录', async () => {
-        try { await api(`/api/jobs/${job.id}/reveal`, { method: 'POST' }) }
+        try { await api(`${jobPath(job)}/reveal`, { method: 'POST' }) }
         catch (error) { notify(error.message, true) }
       }))
     }
@@ -234,8 +243,7 @@ function renderJobs() {
   $('#empty').hidden = filtered.length > 0
   const searching = query.length > 0
   $('#empty-title').textContent = searching ? '没有匹配的任务' : '还没有任务'
-  $('#empty-description').textContent = searching ? '换个关键词试试' : '从左侧工具创建任务'
-  $('#empty-add').hidden = searching
+  $('#empty-description').textContent = searching ? '换个关键词试试' : tools[state.view] ? '从右上角新建任务' : '从左侧工具创建任务'
 }
 
 function linkButton(text, onClick, extra = '') {
@@ -277,7 +285,7 @@ async function changeJob(job, action) {
   renderJobs()
   if (state.selected === job.id) renderDetail(job)
   try {
-    const updated = await api(`/api/jobs/${job.id}/${action}`, { method: 'POST' })
+    const updated = await api(`${jobPath(job)}/${action}`, { method: 'POST' })
     applyJob(updated)
     notify(action === 'pause' ? (updated.state === 'paused' ? '任务已暂停' : updated.state === 'pausing' ? '已请求暂停，正在等待当前文件处理完成' : `任务${stateLabel(updated.state)}`)
       : action === 'resume' ? '任务已继续，正在排队' : '已请求取消任务')
@@ -289,6 +297,7 @@ async function changeJob(job, action) {
 }
 
 function applyJob(job) {
+  if (state.view !== 'tasks' && state.view !== queueOf(job)) return
   const index = state.jobs.findIndex(item => item.id === job.id)
   if (index >= 0) state.jobs[index] = job
   else state.jobs.unshift(job)
@@ -296,9 +305,14 @@ function applyJob(job) {
   if (state.selected === job.id) renderDetail(job)
 }
 
+let listRequest = 0
 async function refreshJobs() {
+  const view = state.view
+  if (view === 'settings') return
+  const request = ++listRequest
   try {
-    const result = await api('/api/jobs')
+    const result = await api(tools[view] ? `/api/${view}/jobs` : '/api/jobs')
+    if (request !== listRequest || state.view !== view) return
     state.jobs = result.jobs || []
     renderJobs()
     if (state.selected) {
@@ -332,13 +346,13 @@ window.addEventListener('message', event => {
 
 // ---------- 添加任务 ----------
 
-setupVideoImport({ api, onSubmit(job) {
+const openVideo = setupVideoImport({ api, onSubmit(job) {
   applyJob(job)
   openDetail(job.id)
   notify('视频抽帧任务已加入队列')
 } })
 
-$('#open-photos').onclick = () => {
+function openPhotos() {
   $('#photo-status').textContent = ''
   $('#photos-dialog').showModal()
   $('#photo-input').focus()
@@ -349,7 +363,7 @@ $('#photo-form').onsubmit = async event => {
   button.disabled = true
   try {
     const spec = { type: 'photo-params', input: $('#photo-input').value.trim(), output: $('#photo-output').value.trim(), forceGimbal: $('#force-gimbal').checked }
-    const job = await api('/api/jobs', { method: 'POST', body: JSON.stringify(spec) })
+    const job = await api('/api/photo-params/jobs', { method: 'POST', body: JSON.stringify(spec) })
     $('#photos-dialog').close()
     applyJob(job)
     openDetail(job.id)
@@ -363,9 +377,7 @@ function openNewJob() {
   $('#input').focus()
 }
 
-$('#add').addEventListener('click', openNewJob)
-$('#sidebar-add').addEventListener('click', openNewJob)
-$('#empty-add').addEventListener('click', openNewJob)
+$('#add').addEventListener('click', () => tools[state.view]?.open())
 
 // 输入目录确定后自动给出输出目录，减少填写。
 $('#input').addEventListener('change', () => {
@@ -384,7 +396,7 @@ $('#new-job').addEventListener('submit', async event => {
   const body = {
     input: $('#input').value.trim(),
     output: $('#output').value.trim(),
-    threads: Number($('#threads').value) || 2,
+    threads: Number($('#threads').value),
     geometry: $('#geometry').value,
     memoryBudgetMiB: Number($('#memoryBudgetMiB').value),
     preview: $('#generatePreview').checked,
@@ -397,7 +409,7 @@ $('#new-job').addEventListener('submit', async event => {
     origin: $('#origin').value.trim(),
   }
   try {
-    const job = await api('/api/jobs', { method: 'POST', body: JSON.stringify(body) })
+    const job = await api('/api/conversions/jobs', { method: 'POST', body: JSON.stringify(body) })
     rememberDefaults(body)
     $('#new-job-dialog').close()
     await refreshJobs()
@@ -449,7 +461,7 @@ function openDetail(id, view = 'job') {
   const job = state.jobs.find(item => item.id === id)
   $('#detail-dialog').showModal()
   if (job) renderDetail(job)
-  if (view === 'job' || ['queued', 'running', 'pausing'].includes(job?.state)) startStreaming(id)
+  if (job && (view === 'job' || ['queued', 'running', 'pausing'].includes(job.state))) startStreaming(jobPath(job))
 }
 
 $('#detail-dialog').addEventListener('close', () => {
@@ -504,7 +516,7 @@ function renderDetail(job) {
   }
   if (state.config?.revealAvailable && job.state === 'succeeded') {
     status.append(linkButton('打开输出目录', async () => {
-      try { await api(`/api/jobs/${job.id}/reveal`, { method: 'POST' }) }
+      try { await api(`${jobPath(job)}/reveal`, { method: 'POST' }) }
       catch (error) { notify(error.message, true) }
     }))
   }
@@ -677,9 +689,9 @@ function pushLine(line) {
   renderLog()
 }
 
-function startStreaming(id) {
-  if (typeof EventSource !== 'function') { startPolling(id); return }
-  const source = new EventSource(withToken(`/api/jobs/${id}/events?after=0`))
+function startStreaming(path) {
+  if (typeof EventSource !== 'function') { startPolling(path); return }
+  const source = new EventSource(withToken(`${path}/events?after=0`))
   state.source = source
   source.addEventListener('log', event => {
     const payload = JSON.parse(event.data)
@@ -699,17 +711,17 @@ function startStreaming(id) {
   source.addEventListener('error', () => {
     if (source.readyState === EventSource.CLOSED) {
       stopStreaming()
-      startPolling(id)
+      startPolling(path)
     }
   })
 }
 
-function startPolling(id) {
+function startPolling(path) {
   state.fallbackTimer = setInterval(async () => {
     try {
-      const result = await api(`/api/jobs/${id}/logs?after=${state.sequence}&limit=500`)
+      const result = await api(`${path}/logs?after=${state.sequence}&limit=500`)
       for (const line of result.lines) pushLine(line)
-      const job = await api(`/api/jobs/${id}`)
+      const job = await api(path)
       applyJob(job)
       if (['succeeded', 'failed', 'canceled'].includes(job.state)) {
         stopStreaming()
@@ -721,14 +733,48 @@ function startPolling(id) {
 
 // ---------- 环境页 ----------
 
+$('#cleanup-artifacts').addEventListener('click', async event => {
+  if (!confirm('清理所有已完成任务登记的产物，包括最近 7 天的产物？文件删除后无法恢复。')) return
+  const button = event.currentTarget
+  const status = $('#cleanup-status')
+  button.disabled = true
+  status.textContent = '正在清理…'
+  try {
+    const result = await api('/api/artifacts/cleanup', {method: 'POST', headers: {'X-Jinggou-Settings': '1'}})
+    status.textContent = `已清理 ${result.files} 个文件，释放 ${(result.bytes / 1048576).toFixed(1)} MiB，跳过 ${result.skipped} 项。`
+  } catch (error) {
+    status.textContent = error.message
+  } finally {
+    button.disabled = false
+  }
+})
+
+const loadCertificateSettings = setupCertificateSettings({api, withToken, refreshDoctor: loadDoctor})
+
+function showView(view) {
+  state.view = view
+  const tool = tools[view]
+  for (const item of document.querySelectorAll('.rail-item')) {
+    const active = item.dataset.view === view
+    item.classList.toggle('active', active)
+    if (active) item.setAttribute('aria-current','page')
+    else item.removeAttribute('aria-current')
+  }
+  $('#view-tasks').hidden = view === 'settings'
+  $('#view-settings').hidden = view !== 'settings'
+  if (view === 'settings') { loadDoctor(); loadCertificateSettings(); return }
+  $('#tasks-title').textContent = tool?.title || '工作台'
+  $('#list-label').textContent = tool ? tool.title + '任务' : '全部任务'
+  $('#add').hidden = !tool
+  $('#add').disabled = !tool?.available(state.config)
+  $('#add-label').textContent = tool?.create || ''
+  state.search = $('#search').value = ''
+  state.jobs = []
+  renderJobs()
+  return refreshJobs()
+}
 for (const button of document.querySelectorAll('.rail-item')) {
-  button.addEventListener('click', () => {
-    for (const item of document.querySelectorAll('.rail-item')) item.classList.toggle('active', item === button)
-    const view = button.dataset.view
-    $('#view-tasks').hidden = view !== 'tasks'
-    $('#view-settings').hidden = view !== 'settings'
-    if (view === 'settings') loadDoctor()
-  })
+  button.addEventListener('click', () => showView(button.dataset.view))
 }
 
 function formatUpdaterStatus(updater) {
@@ -781,7 +827,7 @@ async function loadDoctor() {
     const rows = [
       ['应用版本', report.version],
       ['系统', report.platform],
-      ['HTTP/HTTPS 切片服务', report.httpsAddr ? 'http(s)://' + report.httpsAddr : '未启用'],
+      ['HTTPS 监听地址', report.httpsAddr || '未启用'],
       ['自动更新', formatUpdaterStatus(report.updater)],
       ['数据目录', report.dataDir],
       ['转换器', sidecar.path || '未找到'],
@@ -842,9 +888,11 @@ async function bootstrap() {
   }
   try {
     state.config = await api('/api/config')
-    $('#open-photos').disabled = !state.config.sidecar?.photoParams
-    $('#open-video').disabled = !state.config.videoAvailable
-    $('#open-video').title = state.config.videoAvailable ? '' : '缺少随包 FFmpeg'
+    const defaults = state.config.conversionDefaults
+    if (defaults) {
+      if (!Number($('#threads').value)) $('#threads').value = defaults.threads
+      if (!Number($('#memoryBudgetMiB').value)) $('#memoryBudgetMiB').value = defaults.memoryBudgetMiB
+    }
     $('#video-pick').hidden = !(state.config.videoPickerAvailable && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname))
     if (state.config.version && $('#app-version')) {
       $('#app-version').textContent = 'v' + state.config.version
@@ -880,7 +928,7 @@ async function bootstrap() {
     notify('服务不可用：' + error.message, true)
     return
   }
-  await refreshJobs()
+  await showView(state.view)
   // 本机服务开销可忽略：始终轮询，保证外部提交的任务也能及时出现。
   setInterval(refreshJobs, 4000)
   setInterval(() => {

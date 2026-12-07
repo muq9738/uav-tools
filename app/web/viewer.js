@@ -24,7 +24,7 @@ let noticeTimer;
 let anisotropy = 1;
 const loadStarted = performance.now();
 const authHeaders = token ? { Authorization: `Bearer ${token}` } : {};
-const tilesetURL = `/api/jobs/${encodeURIComponent(jobId)}/tiles/${lightweight ? 'preview/' : ''}tileset.json`;
+const tilesetURL = `/api/conversions/jobs/${encodeURIComponent(jobId)}/tiles/${lightweight ? 'preview/' : ''}tileset.json`;
 
 function formatCount(value) {
   const number = value || 0;
@@ -86,7 +86,7 @@ async function toggleFullscreen() {
 async function loadJobName() {
   if (!jobId) return;
   try {
-    const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { headers: authHeaders });
+    const response = await fetch(`/api/conversions/jobs/${encodeURIComponent(jobId)}`, { headers: authHeaders });
     if (!response.ok) return;
     const job = await response.json();
     const output = String(job.spec?.output || '').replace(/[\\/]+$/, '');

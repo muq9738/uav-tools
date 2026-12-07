@@ -53,13 +53,20 @@ func (s *Server) handleCompatCreateTask(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "请求体不是有效的 JSON："+err.Error())
 		return
 	}
-	opts := request.Options
+	s.createCompatJob(w, r, request.Options)
+}
+
+func (s *Server) createCompatJob(w http.ResponseWriter, r *http.Request, opts compatTaskOptions) {
 	kind := strings.TrimSpace(opts.Type)
 	if kind != "" && !strings.EqualFold(kind, "TiltModelSlicing") && !strings.EqualFold(kind, jobs.VideoFrames) && !strings.EqualFold(kind, jobs.PhotoParams) {
 		writeError(w, http.StatusBadRequest, "不支持的任务类型："+opts.Type)
 		return
 	}
 	spec := mapCompatToSpec(opts)
+	if scope := r.PathValue("scope"); scope != "" && spec.QueueName() != scope {
+		writeError(w, http.StatusBadRequest, "任务类型与工具接口不一致")
+		return
+	}
 	job, err := s.submit(spec)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

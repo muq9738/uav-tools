@@ -107,9 +107,10 @@ type Job struct {
 
 // Result 是转换器退出后的结果。
 type Result struct {
-	ExitCode int
-	Report   json.RawMessage
-	Paused   bool
+	ExitCode   int
+	Report     json.RawMessage
+	Paused     bool
+	FrameFiles []string
 }
 
 // Control 是本次执行的任务私有路径，不属于可提交的转换参数。
@@ -176,21 +177,23 @@ type record struct {
 type Manager struct {
 	cfg Config
 
-	mu      sync.Mutex
-	records map[string]*record
-	order   []string
-	queue   []string
-	running int
-	closed  bool
-	wake    chan struct{}
-	subs    map[string]map[int]chan Notification
-	nextSub int
-	wg      sync.WaitGroup
-	unlock  func()
+	mu        sync.Mutex
+	records   map[string]*record
+	order     []string
+	queues    map[string]*toolQueue
+	defaults  ConversionDefaults
+	preparing map[string]Spec
+	closed    bool
+	subs      map[string]map[int]chan Notification
+	nextSub   int
+	wg        sync.WaitGroup
+	unlock    func()
 
-	pauseResume bool
-	workDir     string
-	temporary   bool
+	cleanupMu      sync.Mutex
+	cleaningOutput string // guarded by mu, reserved while files are removed
+	pauseResume    bool
+	workDir        string
+	temporary      bool
 }
 
 // New 构建 Manager，并在给出 DataDir 时恢复上次的任务索引。
@@ -220,7 +223,7 @@ func New(cfg Config) (*Manager, error) {
 	m := &Manager{
 		cfg:     cfg,
 		records: map[string]*record{},
-		wake:    make(chan struct{}, 1),
+		queues:  make(map[string]*toolQueue), defaults: hostDefaults(cfg.MaxParallel), preparing: make(map[string]Spec),
 		subs:    map[string]map[int]chan Notification{},
 		workDir: cfg.DataDir,
 	}
@@ -249,8 +252,13 @@ func New(cfg Config) (*Manager, error) {
 			return nil, err
 		}
 	}
-	m.wg.Add(1)
-	go m.dispatch()
+	for name, limit := range map[string]int{Conversions: cfg.MaxParallel, VideoFrames: 1, PhotoParams: 1} {
+		m.queues[name] = &toolQueue{limit: limit, wake: make(chan struct{}, 1)}
+	}
+	for _, queue := range m.queues {
+		m.wg.Add(1)
+		go m.dispatch(queue)
+	}
 	return m, nil
 }
 
@@ -259,6 +267,14 @@ func (m *Manager) MaxParallel() int { return m.cfg.MaxParallel }
 
 // Submit 校验并提交一个任务。校验失败时不产生任务。
 func (m *Manager) Submit(spec Spec) (Job, error) {
+	if spec.Type == "" {
+		if spec.Threads == 0 {
+			spec.Threads = m.defaults.Threads
+		}
+		if spec.MemoryBudgetMiB == 0 {
+			spec.MemoryBudgetMiB = m.defaults.MemoryBudgetMiB
+		}
+	}
 	normalized, err := normalize(spec)
 	if err != nil {
 		return Job{}, err
@@ -267,6 +283,10 @@ func (m *Manager) Submit(spec Spec) (Job, error) {
 	if m.closed {
 		m.mu.Unlock()
 		return Job{}, errors.New("服务正在关闭")
+	}
+	if m.cleaningOutput != "" && overlapsJob(m.cleaningOutput, normalized) {
+		m.mu.Unlock()
+		return Job{}, errors.New("任务路径正在清理产物，请稍后重试")
 	}
 	for _, existing := range m.records {
 		if existing.job.State.Terminal() {
@@ -281,14 +301,33 @@ func (m *Manager) Submit(spec Spec) (Job, error) {
 			return Job{}, errors.New("输出目录包含进行中任务的输入目录，无法覆盖")
 		}
 	}
+	for _, reserved := range m.preparing {
+		if pathsOverlap(reserved.Output, normalized.Output) || within(reserved.Output, normalized.Input) || (normalized.Overwrite && within(normalized.Output, reserved.Input)) {
+			m.mu.Unlock()
+			return Job{}, errors.New("输出目录正被进行中的任务占用")
+		}
+	}
+	id := newID()
 	if normalized.Overwrite {
-		if err := clearOutputDir(normalized.Output); err != nil {
+		// Keep filesystem cleanup outside the scheduler lock while reserving the paths.
+		m.preparing[id] = normalized
+		m.wg.Add(1)
+		m.mu.Unlock()
+		err := clearOutputDir(normalized.Output)
+		m.mu.Lock()
+		delete(m.preparing, id)
+		m.wg.Done()
+		if err != nil {
 			m.mu.Unlock()
 			return Job{}, err
 		}
+		if m.closed {
+			m.mu.Unlock()
+			return Job{}, errors.New("服务正在关闭")
+		}
 	}
 	rec := &record{job: Job{
-		ID:        newID(),
+		ID:        id,
 		Spec:      normalized,
 		State:     StateQueued,
 		CreatedAt: m.cfg.Now(),
@@ -296,18 +335,19 @@ func (m *Manager) Submit(spec Spec) (Job, error) {
 	}}
 	m.records[rec.job.ID] = rec
 	m.order = append(m.order, rec.job.ID)
-	m.queue = append(m.queue, rec.job.ID)
+	queue := m.queues[normalized.QueueName()]
+	queue.pending = append(queue.pending, rec.job.ID)
 	if err := m.saveLocked(); err != nil {
 		delete(m.records, rec.job.ID)
 		m.order = m.order[:len(m.order)-1]
-		m.queue = m.queue[:len(m.queue)-1]
+		queue.pending = queue.pending[:len(queue.pending)-1]
 		m.mu.Unlock()
 		return Job{}, err
 	}
 	job := rec.job
 	m.notifyLocked(rec, "state", nil)
 	m.mu.Unlock()
-	m.signal()
+	queue.signal()
 	return job, nil
 }
 
@@ -323,12 +363,17 @@ func (m *Manager) Get(id string) (Job, error) {
 }
 
 // List 按提交时间倒序返回全部任务。
-func (m *Manager) List() []Job {
+func (m *Manager) List() []Job { return m.ListQueue("") }
+
+func (m *Manager) ListQueue(scope string) []Job {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]Job, 0, len(m.order))
 	for _, id := range m.order {
-		out = append(out, m.records[id].job)
+		job := m.records[id].job
+		if scope == "" || job.Spec.QueueName() == scope {
+			out = append(out, job)
+		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out
@@ -409,14 +454,13 @@ func (m *Manager) Pause(id string) error {
 			return fmt.Errorf("无法建立暂停令牌：%w", err)
 		}
 	} else {
-		m.removeFromQueueLocked(id)
+		m.queues[rec.job.Spec.QueueName()].remove(id)
 	}
 	line := m.appendLocked(rec, "info", text)
 	m.saveLocked()
 	m.notifyLocked(rec, "log", &line)
 	m.notifyLocked(rec, "state", nil)
 	m.mu.Unlock()
-	m.signal()
 	return nil
 }
 
@@ -460,13 +504,14 @@ func (m *Manager) Resume(id string) error {
 		m.mu.Unlock()
 		return err
 	}
-	m.queue = append(m.queue, id)
+	queue := m.queues[rec.job.Spec.QueueName()]
+	queue.pending = append(queue.pending, id)
 	line := m.appendLocked(rec, "info", "任务继续，已重新排队")
 	m.saveLocked()
 	m.notifyLocked(rec, "log", &line)
 	m.notifyLocked(rec, "state", nil)
 	m.mu.Unlock()
-	m.signal()
+	queue.signal()
 	return nil
 }
 
@@ -493,7 +538,8 @@ func (m *Manager) Cancel(id string) error {
 			}
 			cleanupDirectory = rec.job.CheckpointDir
 		}
-		m.removeFromQueueLocked(id)
+		queue := m.queues[rec.job.Spec.QueueName()]
+		queue.remove(id)
 		now := m.cfg.Now()
 		rec.job.State = StateCanceled
 		rec.job.FinishedAt = &now
@@ -502,7 +548,7 @@ func (m *Manager) Cancel(id string) error {
 		if err := m.saveLocked(); err != nil {
 			rec.job = previous
 			if previous.State == StateQueued {
-				m.queue = append(m.queue, id)
+				queue.pending = append(queue.pending, id)
 			}
 			m.mu.Unlock()
 			return err
@@ -532,7 +578,6 @@ func (m *Manager) Cancel(id string) error {
 	m.notifyLocked(rec, "log", &line)
 	m.notifyLocked(rec, "state", nil)
 	m.mu.Unlock()
-	m.signal()
 	return cleanupErr
 }
 
@@ -576,7 +621,9 @@ func (m *Manager) Close() {
 		}
 	}
 	m.mu.Unlock()
-	m.signal()
+	for _, queue := range m.queues {
+		queue.signal()
+	}
 	m.wg.Wait()
 	m.mu.Lock()
 	for _, rec := range m.records {
@@ -595,14 +642,7 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 }
 
-func (m *Manager) signal() {
-	select {
-	case m.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (m *Manager) dispatch() {
+func (m *Manager) dispatch(queue *toolQueue) {
 	defer m.wg.Done()
 	for {
 		m.mu.Lock()
@@ -610,14 +650,13 @@ func (m *Manager) dispatch() {
 			m.mu.Unlock()
 			return
 		}
-		if m.running >= m.cfg.MaxParallel || len(m.queue) == 0 {
-			wait := m.wake
+		if queue.running >= queue.limit || len(queue.pending) == 0 {
 			m.mu.Unlock()
-			<-wait
+			<-queue.wake
 			continue
 		}
-		id := m.queue[0]
-		m.queue = m.queue[1:]
+		id := queue.pending[0]
+		queue.pending = queue.pending[1:]
 		rec := m.records[id]
 		if rec == nil || rec.job.State != StateQueued {
 			m.mu.Unlock()
@@ -645,7 +684,7 @@ func (m *Manager) dispatch() {
 		}
 		rec.job.Progress.Stage = "starting"
 		rec.job.Progress.Unit = "files"
-		m.running++
+		queue.running++
 		line := m.appendLocked(rec, "info", "开始执行任务")
 		m.saveLocked()
 		m.notifyLocked(rec, "log", &line)
@@ -713,9 +752,15 @@ func (m *Manager) execute(ctx context.Context, rec *record, control Control, can
 	defer cancel()
 	sink := &recordSink{manager: m, rec: rec}
 	result, err := m.cfg.Runner.Convert(ctx, rec.job.Spec, control, sink)
+	if err == nil && !result.Paused && m.cfg.DataDir != "" {
+		if manifestErr := m.recordArtifacts(rec.job.ID, rec.job.Spec, result.FrameFiles); manifestErr != nil {
+			sink.Log("warn", "无法登记产物清单："+manifestErr.Error())
+		}
+	}
 
 	m.mu.Lock()
-	m.running--
+	queue := m.queues[rec.job.Spec.QueueName()]
+	queue.running--
 	now := m.cfg.Now()
 	rec.cancel = nil
 	rec.job.FinishedAt = &now
@@ -749,14 +794,18 @@ func (m *Manager) execute(ctx context.Context, rec *record, control Control, can
 			rec.job.Report = result.Report
 		}
 	}
-	line := m.appendLocked(rec, "info", fmt.Sprintf("任务状态：%s", rec.job.State))
+	level, message := "info", fmt.Sprintf("任务状态：%s", rec.job.State)
+	if rec.job.State == StateFailed {
+		level, message = "error", rec.job.Error
+	}
+	line := m.appendLocked(rec, level, message)
 	if err := m.saveLocked(); err != nil {
 		m.appendLocked(rec, "error", "无法持久化任务状态："+err.Error())
 	}
 	m.notifyLocked(rec, "log", &line)
 	m.notifyLocked(rec, "state", nil)
 	m.mu.Unlock()
-	m.signal()
+	queue.signal()
 }
 
 type recordSink struct {
@@ -831,15 +880,6 @@ func (m *Manager) notifyLocked(rec *record, kind string, line *Line) {
 	}
 }
 
-func (m *Manager) removeFromQueueLocked(id string) {
-	for i, queued := range m.queue {
-		if queued == id {
-			m.queue = append(m.queue[:i], m.queue[i+1:]...)
-			return
-		}
-	}
-}
-
 type persisted struct {
 	Jobs []Job `json:"jobs"`
 }
@@ -890,8 +930,6 @@ func (m *Manager) restore() error {
 			rec.job.State = StateFailed
 			rec.job.FinishedAt = &now
 			rec.job.Error = "服务重启，任务已中断；请重新提交"
-			rec.seq++
-			rec.job.Sequence = rec.seq
 		}
 		lines, err := readLogFile(filepath.Join(m.cfg.DataDir, "logs", job.ID+".log"))
 		if err == nil {
@@ -910,6 +948,9 @@ func (m *Manager) restore() error {
 				rec.job.FinishedAt = &now
 				rec.job.Error = err.Error()
 			}
+		}
+		if rec.job.State == StateFailed && job.State != StateFailed {
+			m.appendLocked(rec, "error", rec.job.Error)
 		}
 		m.records[job.ID] = rec
 		m.order = append(m.order, job.ID)

@@ -72,25 +72,51 @@ func TestCompatCreateTaskMapping(t *testing.T) {
 		},
 	}
 
-	status, created := postJSON(t, server.URL+"/task/create", payload)
-	if status != http.StatusCreated {
-		t.Fatalf("期望 201 Created，实际 %d %v", status, created)
-	}
-	id, _ := created["id"].(string)
-	if id == "" || created["name"] != "site_001" {
-		t.Fatalf("返回体缺少 id 或 name：%v", created)
-	}
-	waitManagerState(t, manager, id, jobs.StateSucceeded)
+	for _, endpoint := range []string{"/task/create", "/api/conversions/jobs", "/api/conversions/task/create"} {
+		t.Run(endpoint, func(t *testing.T) {
+			status, created := postJSON(t, server.URL+endpoint, payload)
+			if status != http.StatusCreated {
+				t.Fatalf("期望 201 Created，实际 %d %v", status, created)
+			}
+			id, _ := created["id"].(string)
+			if id == "" || created["name"] != "site_001" {
+				t.Fatalf("返回体缺少 id 或 name：%v", created)
+			}
+			waitManagerState(t, manager, id, jobs.StateSucceeded)
 
-	got := runner.lastSpec()
-	if got.Input != input || got.Output != output {
-		t.Fatalf("路径映射错误：got (%q -> %q), want (%q -> %q)", got.Input, got.Output, input, output)
+			got := runner.lastSpec()
+			if got.Input != input || got.Output != output {
+				t.Fatalf("路径映射错误：got (%q -> %q), want (%q -> %q)", got.Input, got.Output, input, output)
+			}
+			if got.SRS != "ENU:30.25,120.15" || got.Origin != "0,0,0" {
+				t.Fatalf("坐标映射错误：%q / %q", got.SRS, got.Origin)
+			}
+			if got.Name != "site_001" || got.Geometry != "draco" || !got.EmbedTextures || !got.Preview || !got.Overwrite || got.TextureFormat != "original" || !got.RebuildTop || got.Threads != 32 {
+				t.Fatalf("参数映射错误：%+v", got)
+			}
+			wrapped, ok := created["job"].(map[string]any)
+			if !ok || wrapped["id"] != id || wrapped["state"] != created["state"] {
+				t.Fatalf("unexpected compatibility response: %v", created)
+			}
+		})
 	}
-	if got.SRS != "ENU:30.25,120.15" || got.Origin != "0,0,0" {
-		t.Fatalf("坐标映射错误：%q / %q", got.SRS, got.Origin)
+}
+
+func TestConversionCreateRejectsAmbiguousPayload(t *testing.T) {
+	server, manager := newTestServer(t, Options{})
+	url := server.URL + "/api/conversions/jobs"
+	for _, payload := range []map[string]any{
+		{"options": nil}, {"options": "invalid"},
+		{"options": map[string]any{"type": "TiltModelSlicing", "inputPath": sampleInput(t), "outputPath": t.TempDir()}, "overwrite": false},
+		{"options": map[string]any{"type": jobs.PhotoParams, "inputPath": sampleInput(t), "outputPath": t.TempDir()}},
+		{"input": sampleInput(t), "output": t.TempDir(), "unknown": true},
+	} {
+		if code, _ := postJSON(t, url, payload); code != http.StatusBadRequest {
+			t.Fatalf("%v returned %d", payload, code)
+		}
 	}
-	if got.Name != "site_001" || got.Geometry != "draco" || !got.EmbedTextures || !got.Preview || !got.Overwrite || got.TextureFormat != "original" || !got.RebuildTop || got.Threads != 32 {
-		t.Fatalf("参数映射错误：%+v", got)
+	if len(manager.List()) != 0 {
+		t.Fatal("invalid request submitted a job")
 	}
 }
 

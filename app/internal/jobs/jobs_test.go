@@ -300,6 +300,28 @@ func TestQueuedJobCanBeCanceled(t *testing.T) {
 	}
 }
 
+func TestFailureReasonIsRecordedInLogs(t *testing.T) {
+	reason := "第 2/3 张「损坏.jpg」解析照片元数据失败：JPEG 文件头无效"
+	manager, err := New(Config{Runner: &fakeRunner{fail: errors.New(reason)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	job, err := manager.Submit(Spec{Input: newInput(t), Output: filepath.Join(t.TempDir(), "out")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := waitFor(t, manager, job.ID, StateFailed)
+	lines, _, err := manager.Logs(job.ID, 0, 100)
+	if err != nil || len(lines) == 0 {
+		t.Fatalf("读取失败日志：%v，行数 %d", err, len(lines))
+	}
+	last := lines[len(lines)-1]
+	if last.Level != "error" || last.Text != reason || last.Text != failed.Error {
+		t.Fatalf("任务错误与日志不一致：%+v，%q", last, failed.Error)
+	}
+}
+
 func TestStateSurvivesRestartAndInterruptedJobsFail(t *testing.T) {
 	dataDir := t.TempDir()
 	input := newInput(t)
@@ -349,6 +371,10 @@ func TestStateSurvivesRestartAndInterruptedJobsFail(t *testing.T) {
 	dead, err := restored.Get("interrupted")
 	if err != nil || dead.State != StateFailed || !strings.Contains(dead.Error, "服务重启") {
 		t.Fatalf("中断任务应标记失败：%+v %v", dead, err)
+	}
+	lines, _, err = restored.Logs(dead.ID, 0, 100)
+	if err != nil || len(lines) != 1 || lines[0].Level != "error" || lines[0].Text != dead.Error {
+		t.Fatalf("中断原因未写入日志：%+v %v", lines, err)
 	}
 }
 

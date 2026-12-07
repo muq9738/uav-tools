@@ -49,6 +49,31 @@ with tempfile.TemporaryDirectory() as tmp:
             assert [float(attrs[f'{{{uri}}}Gimbal{axis}Degree']) for axis in ('Pitch', 'Roll', 'Yaw')] == [-90, 3, -12.5]
             assert list(map(float, row[11:14])) == [-90, 3, -12.5]
 
+    # Reproduce the split DJI packet with its unmarked 8 KiB reservation before MPF.
+    folder, dest = tmp / 'split-packet', tmp / 'out-split'
+    folder.mkdir()
+    dest.mkdir()
+    exif = b'Exif\0\0' + packet[:120]
+    trailer = b'<?xpacket end="w"?>\n'
+    remainder = packet[120:].ljust(8192 - len(trailer)) + trailer
+    tail = b'\xff\xe2\x00\x06MPF\0' + base[2:]
+    prefix = base[:2] + b'\xff\xe1' + struct.pack('>H', len(exif) + 2) + exif
+    split = folder / 'split.jpg'
+    split.write_bytes(prefix + remainder + tail)
+    subprocess.run([str(binary), '--photo-params', str(folder), str(dest), str(dest), '--force-gimbal'], check=True)
+    data = (dest / 'photos/split.jpg').read_bytes()
+    assert data[:len(prefix)] == prefix and data[len(prefix) + 8192:] == tail
+    restored = data[len(prefix):len(prefix) + 8192]
+    assert restored.startswith(b'\xff\xe1' + struct.pack('>H', 8190) + header)
+    attrs = next(ET.fromstring(restored[4 + len(header):]).iter('{http://www.w3.org/1999/02/22-rdf-syntax-ns#}Description')).attrib
+    assert float(attrs[f'{{{uri}}}GimbalYawDegree']) == -12.5
+    split.write_bytes(prefix + remainder[:-1] + b'?' + tail)
+    invalid = tmp / 'out-invalid'
+    invalid.mkdir()
+    failed = subprocess.run([str(binary), '--photo-params', str(folder), str(invalid), str(invalid)], capture_output=True)
+    reason = failed.stderr.decode('utf-8')
+    assert failed.returncode and '第 1/1 张「split.jpg」解析照片元数据失败：JPEG 段头无效' in reason
+
     # Exercise both orders of MPF and XMP. The second JPEG must remain addressable.
     for mpf_first in (True, False):
         folder = tmp / f'mpo-{mpf_first}'

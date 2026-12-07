@@ -21,7 +21,7 @@ func acquireLock(dir string) (func(), error) {
 	err = windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped)
 	if err != nil {
 		file.Close()
-		return nil, errors.New("数据目录已被另一个 osgb-tiles-app 实例占用；请先关闭该实例，或为本次运行指定其他 --data-dir")
+		return nil, errors.New("数据目录已被另一个景构实例占用；请先关闭该实例，或为本次运行指定其他 --data-dir")
 	}
 	return func() {
 		windows.UnlockFileEx(windows.Handle(file.Fd()), 0, 1, 0, &overlapped)

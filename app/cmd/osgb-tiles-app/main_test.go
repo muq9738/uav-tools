@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -79,13 +80,22 @@ func TestDualHTTPUIAndHTTPSCompatListener(t *testing.T) {
 	go httpServer.Serve(httpListener)
 	defer httpServer.Shutdown(context.Background())
 
-	compatServer, compatAddr, certSource, err := startHTTPSCompatServer(srv.Handler(), "127.0.0.1:0", "", "", "", dataDir, nil)
+	compatRaw, err := api.Listen("127.0.0.1:0", "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer compatRaw.Close()
+	compatAddr := compatRaw.Addr()
+	security, err := api.NewServiceTLS(dataDir, compatAddr.String(), "", "", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compatServer := serveListener(security.Listener(compatRaw), srv.Handler(), func(err error) { t.Error(err) })
 	defer compatServer.Shutdown(context.Background())
-	if certSource == "" {
-		t.Fatal("应返回自签证书路径")
+	roots := x509.NewCertPool()
+	certPEM, err := os.ReadFile(filepath.Join(dataDir, "tls", "cert.pem"))
+	if err != nil || !roots.AppendCertsFromPEM(certPEM) {
+		t.Fatal("证书读取失败", err)
 	}
 
 	inDir := filepath.Join(t.TempDir(), "osgb-in")
@@ -106,7 +116,7 @@ func TestDualHTTPUIAndHTTPSCompatListener(t *testing.T) {
 	})
 
 	httpsClient := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}},
 		Timeout:   5 * time.Second,
 	}
 	resp, err := httpsClient.Post("https://"+compatAddr.String()+"/task/create", "application/json", bytes.NewReader(payload))

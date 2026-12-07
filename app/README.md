@@ -17,7 +17,7 @@ macOS 打开 `OSGB 转 3D Tiles.app`；Windows/Linux 使用相应桌面包或便
 
 macOS App 的 CLI 位于 `OSGB 转 3D Tiles.app/Contents/Resources/bin/osgb-tiles`。Windows 文件名带 `.exe`。
 
-Windows 默认提供完整便携目录：先解压整个 ZIP，再双击 `OSGB 转 3D Tiles.exe`，必须保留同目录的 `bin/`、DLL、插件与许可。安装是可选的；`osgb-tiles-setup-*.exe` 使用 MyGo 的用户级安装，默认写入当前用户的 `%LOCALAPPDATA%\Programs`，不请求管理员权限。
+Windows 用户双击 `osgb-tiles-setup-*.exe` 安装。安装器会将桌面程序、原生转换器、DLL 和插件一同安装到当前用户的 `%LOCALAPPDATA%\Programs`，无需管理员权限。旧版 Codev 可在原环境中继续通过 `/task/create` 提交切片任务。
 
 桌面窗口需要 Microsoft WebView2 Runtime。若尚未安装或不希望安装，运行包内的 `Start Browser.cmd`，使用默认浏览器和同一个随包转换器；输入、输出目录需手动填写本机路径，按终端 Ctrl+C 停止服务。也可运行 `osgb-tiles-app --browser`。缺少转换器或 WebView2 时，双击桌面程序会显示启动错误。
 

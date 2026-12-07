@@ -459,6 +459,15 @@ select:disabled, input:disabled { background-color: #f1f3f2; color: #99a29d; }
 .chip::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .chip.ok { border-color: #cce3d8; background: #f1faf6; color: var(--success); }
 .chip.bad { border-color: #efcfca; background: #fff5f3; color: var(--danger); }
+.settings-section { max-width: 900px; margin-bottom: 30px; }
+.settings-section h2 { font-size: 17px; margin: 0 0 12px; }
+.settings-section > .page-head { margin-bottom: 12px; }
+.settings-section > .page-head h2 { margin: 0; }
+.certificate-settings { font-size: 13px; }
+.certificate-settings input { max-width: 100%; }
+.certificate-settings input[type=checkbox] { vertical-align: middle; }
+#cert-url { flex: 1; min-width: 0; }
+#cert-status:empty { display: none; }
 .doctor { max-width: 900px; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .doctor .row-item { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 20px; align-items: center; min-height: 58px; padding: 12px 20px; border-bottom: 1px solid #edf0ee; }
 .doctor .row-item:last-child { border-bottom: 0; }

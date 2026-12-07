@@ -37,7 +37,7 @@ func exportSuperResolved(ctx context.Context, ff, path, dir string, state *selec
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	args := append(inputArgs(path), "-v", "error", "-/filter:v", script, "-fps_mode", "passthrough", "-color_range", "pc", "-f", "yuv4mpegpipe", "pipe:1")
+	args := append(inputArgs(path), "-v", "error", "-/filter:v", script, "-fps_mode", "passthrough", "-threads", "1", "-color_range", "pc", "-f", "yuv4mpegpipe", "pipe:1")
 	cmd := exec.CommandContext(ctx, ff, args...)
 	var log bytes.Buffer
 	cmd.Stderr = &log

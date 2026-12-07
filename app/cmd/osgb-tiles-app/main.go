@@ -35,7 +35,7 @@ import (
 const defaultCompatHTTPSAddr = "0.0.0.0:42225"
 
 // version 由构建参数覆盖。
-var version = "0.6.21"
+var version = "0.6.24"
 
 func appVersion() string {
 	if v := strings.TrimSpace(mygo.App.Version()); v != "" && v != "0.0.0" {
@@ -60,24 +60,14 @@ func resolveCompatHTTPSAddr(httpsAddr, primaryAddr string, headless, primaryTLS 
 	return ""
 }
 
-func startHTTPSCompatServer(handler http.Handler, listenAddr, token, certFile, keyFile, dataDir string, onErr func(error)) (*http.Server, net.Addr, string, error) {
-	rawListener, err := api.Listen(listenAddr, token)
-	if err != nil {
-		return nil, nil, "", fmt.Errorf("无法在 %s 启动内置 HTTPS 切片服务（端口可能已被占用；可用 --https-addr=off 禁用或指定其他端口）：%w", listenAddr, err)
-	}
-	tlsConfig, certSource, err := api.LoadOrGenerateTLSConfig(certFile, keyFile, dataDir, listenAddr)
-	if err != nil {
-		rawListener.Close()
-		return nil, nil, "", fmt.Errorf("初始化内置 HTTPS 证书失败：%w", err)
-	}
-	dualListener := api.NewDualProtocolListener(rawListener, tlsConfig)
+func serveListener(listener net.Listener, handler http.Handler, onErr func(error)) *http.Server {
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
-		if err := srv.Serve(dualListener); err != nil && !errors.Is(err, http.ErrServerClosed) && onErr != nil {
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			onErr(err)
 		}
 	}()
-	return srv, dualListener.Addr(), certSource, nil
+	return srv
 }
 
 func init() {
@@ -105,7 +95,7 @@ func run() error {
 	tlsKey := flags.String("tls-key", "", "HTTPS 私钥 PEM 路径（与 --tls-cert 配合使用）")
 	dataDir := flags.String("data-dir", "", "数据目录，保存任务索引与日志")
 	sidecar := flags.String("sidecar", "", "转换器路径；默认在本程序旁或 PATH 中查找 osgb-tiles")
-	maxParallel := flags.Int("max-parallel", 0, "同时转换的任务上限（0 为自动，可用 CPU 数达到 4 时默认 2，否则 1）")
+	maxParallel := flags.Int("max-parallel", 0, "同时运行的格式转换数（0 为自动，抽帧、补参各有独立名额）")
 	showVersion := flags.Bool("version", false, "输出版本后退出")
 	doctor := flags.Bool("doctor", false, "检查运行环境与转换器后退出")
 	if err := flags.Parse(os.Args[1:]); err != nil {
@@ -143,7 +133,7 @@ func run() error {
 	}
 
 	if *dataDir == "" {
-		def, err := api.DefaultDataDir()
+		def, err := jobs.DefaultDataDir()
 		if err != nil {
 			return err
 		}
@@ -164,7 +154,12 @@ func run() error {
 	defer manager.Close()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
+	cleanupDone := make(chan struct{})
+	go func() {
+		defer close(cleanupDone)
+		manager.RunArtifactCleanup(ctx)
+	}()
+	defer func() { cancel(); <-cleanupDone }()
 
 	var picker *desktop.Picker
 	var checkUpdates func()
@@ -209,9 +204,26 @@ func run() error {
 	}
 	enableTLS := *useTLS || *tlsCert != "" || *tlsKey != ""
 	compatHTTPSAddr := resolveCompatHTTPSAddr(*httpsAddr, *addr, *headless, enableTLS)
-	activeHTTPSAddr := compatHTTPSAddr
-	if activeHTTPSAddr == "" && enableTLS {
-		activeHTTPSAddr = *addr
+	listener, err := api.Listen(*addr, *token)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	managed := listener
+	if compatHTTPSAddr != "" {
+		managed, err = api.Listen(compatHTTPSAddr, *token)
+		if err != nil {
+			return fmt.Errorf("无法监听切片兼容端口 %s：%w", compatHTTPSAddr, err)
+		}
+		defer managed.Close()
+	}
+	serviceTLS, err := api.NewServiceTLS(*dataDir, managed.Addr().String(), *tlsCert, *tlsKey, compatHTTPSAddr != "" || enableTLS, enableTLS && compatHTTPSAddr == "")
+	if err != nil {
+		return err
+	}
+	primaryHTTPSAddr := ""
+	if enableTLS {
+		primaryHTTPSAddr = listener.Addr().String()
 	}
 	options := api.Options{
 		Manager:       manager,
@@ -223,7 +235,8 @@ func run() error {
 		DataDir:       *dataDir,
 		MaxParallel:   manager.MaxParallel(),
 		Desktop:       picker != nil,
-		HTTPSAddr:     activeHTTPSAddr,
+		HTTPSAddr:     primaryHTTPSAddr,
+		ServiceTLS:    serviceTLS,
 		CheckUpdates:  checkUpdates,
 		UpdaterStatus: updaterStatus,
 	}
@@ -236,26 +249,18 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	listener, err := api.Listen(*addr, *token)
-	if err != nil {
-		return err
-	}
-	if enableTLS {
-		tlsConfig, certSource, err := api.LoadOrGenerateTLSConfig(*tlsCert, *tlsKey, *dataDir, *addr)
+	if compatHTTPSAddr == "" {
+		listener = serviceTLS.Listener(listener)
+	} else if enableTLS {
+		cfg, _, err := api.LoadOrGenerateTLSConfig(*tlsCert, *tlsKey, *dataDir, *addr)
 		if err != nil {
-			listener.Close()
 			return err
 		}
-		log.Printf("已启用内置 HTTPS（证书：%s）", certSource)
-		listener = tls.NewListener(listener, tlsConfig)
+		listener = tls.NewListener(listener, cfg)
 	}
-	httpServer := &http.Server{Handler: server.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	go func() {
-		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("HTTP 服务结束：%v", err)
-			cancel()
-		}
-	}()
+	onServeError := func(err error) { log.Printf("HTTP 服务结束：%v", err); cancel() }
+	handler := server.Handler()
+	httpServer := serveListener(listener, handler, onServeError)
 
 	var compatServer *http.Server
 	var shutdownOnce sync.Once
@@ -280,15 +285,8 @@ func run() error {
 	defer shutdownResources()
 
 	if compatHTTPSAddr != "" {
-		srv, compatBound, certSource, err := startHTTPSCompatServer(server.Handler(), compatHTTPSAddr, *token, *tlsCert, *tlsKey, *dataDir, func(err error) {
-			log.Printf("内置 HTTPS 切片服务结束：%v", err)
-			cancel()
-		})
-		if err != nil {
-			return err
-		}
-		compatServer = srv
-		log.Printf("内置 HTTP/HTTPS 切片兼容服务已监听：http(s)://%s（证书：%s）", compatBound.String(), certSource)
+		compatServer = serveListener(serviceTLS.Listener(managed), handler, onServeError)
+		log.Printf("切片兼容服务已监听：%s", managed.Addr())
 	}
 	if picker != nil {
 		// 热更新 Relaunch 在 OnQuit 之后重启新进程，必须提前释放数据目录锁与 42225 端口。
@@ -296,7 +294,7 @@ func run() error {
 	}
 
 	url := pageURL(listener.Addr(), *token, enableTLS)
-	log.Printf("界面地址：%s", url)
+	log.Printf("界面地址：%s", pageURL(listener.Addr(), "", enableTLS))
 	if *browser {
 		var command *exec.Cmd
 		switch runtime.GOOS {

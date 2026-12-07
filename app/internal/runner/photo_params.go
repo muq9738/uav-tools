@@ -27,7 +27,7 @@ func (e *Exec) photoParams(ctx context.Context, spec jobs.Spec, sink jobs.Sink) 
 	}
 	stage, err := os.MkdirTemp(parent, ".photo-params-")
 	if err != nil {
-		return failed, err
+		return failed, fmt.Errorf("创建补参暂存目录失败：%w", err)
 	}
 	defer os.RemoveAll(stage)
 	args := []string{"--photo-params", spec.Input, stage, spec.Output}
@@ -45,22 +45,32 @@ func (e *Exec) photoParams(ctx context.Context, spec jobs.Spec, sink jobs.Sink) 
 		return failed, err
 	}
 	if err = cmd.Start(); err != nil {
-		return failed, err
+		return failed, fmt.Errorf("启动图片补参转换器失败：%w", err)
 	}
-	sink.Log("info", "正在读取照片元数据并生成 POS")
+	mode := "按首张照片判断是否补偿云台角"
+	if spec.ForceGimbal {
+		mode = "强制补偿云台角"
+	}
+	sink.Log("info", "开始图片补参，"+mode)
 	var report json.RawMessage
+	var completed string
 	scanner := bufio.NewScanner(pipe)
 	for scanner.Scan() {
 		var msg struct {
-			Done, Total int
-			ReportPath  string
+			Done, Total         int
+			ReportPath, Message string
+			Summary             struct{ Total, Compensated int }
 		}
 		if err = json.Unmarshal(scanner.Bytes(), &msg); err != nil {
 			break
 		}
 		if msg.ReportPath != "" {
 			report = append(json.RawMessage(nil), scanner.Bytes()...)
+			completed = fmt.Sprintf("已发布 %d 张建模照片，其中 %d 张补写云台角；POS 和补参报告已保存", msg.Summary.Total, msg.Summary.Compensated)
 			continue
+		}
+		if msg.Message != "" {
+			sink.Log("info", msg.Message)
 		}
 		sink.Progress(jobs.Progress{Stage: "photo-params", Done: msg.Done, Total: msg.Total, Unit: "photos", Source: "native"})
 	}
@@ -75,18 +85,22 @@ func (e *Exec) photoParams(ctx context.Context, spec jobs.Spec, sink jobs.Sink) 
 		return failed, ctx.Err()
 	}
 	if err != nil {
-		return failed, err
+		return failed, fmt.Errorf("读取补参进度失败：%w %s", err, strings.TrimSpace(stderr.String()))
 	}
 	if waitErr != nil {
-		return failed, fmt.Errorf("图片补参失败: %w %s", waitErr, strings.TrimSpace(stderr.String()))
+		failed.ExitCode = cmd.ProcessState.ExitCode()
+		return failed, fmt.Errorf("图片补参失败（%w）：%s", waitErr, strings.TrimSpace(stderr.String()))
 	}
 	if len(report) == 0 {
 		return failed, errors.New("图片补参未返回结果")
 	}
 	for _, name := range []string{"uav-report.json", "POS_residual_of_camera.csv"} {
 		info, err := os.Stat(filepath.Join(stage, name))
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-			return failed, fmt.Errorf("缺少补参产物 %s", name)
+		if err != nil {
+			return failed, fmt.Errorf("检查补参产物失败：%w", err)
+		}
+		if !info.Mode().IsRegular() || info.Size() == 0 {
+			return failed, fmt.Errorf("补参产物为空或不是文件：%s", name)
 		}
 	}
 	// Windows cannot rename a directory over an empty directory. Remove only an empty target.
@@ -101,7 +115,8 @@ func (e *Exec) photoParams(ctx context.Context, spec jobs.Spec, sink jobs.Sink) 
 		return failed, err
 	}
 	if err = os.Rename(stage, spec.Output); err != nil {
-		return failed, err
+		return failed, fmt.Errorf("发布补参输出目录失败：%w", err)
 	}
+	sink.Log("info", completed)
 	return jobs.Result{Report: report}, nil
 }

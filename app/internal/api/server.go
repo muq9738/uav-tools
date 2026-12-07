@@ -4,15 +4,16 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -42,6 +43,7 @@ type Options struct {
 	MaxParallel int
 	Desktop     bool
 	HTTPSAddr   string
+	ServiceTLS  *ServiceTLS
 	// Picker 只在桌面模式下提供，用于调起系统目录选择器。
 	Picker    func(ctx context.Context) (string, error)
 	PickVideo func(context.Context) (string, error)
@@ -79,23 +81,35 @@ func New(options Options) (*Server, error) {
 // Handler 返回完整路由。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	if s.options.ServiceTLS != nil {
+		s.options.ServiceTLS.routes(mux)
+	}
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/config", s.handleConfig)
+	mux.HandleFunc("POST /api/artifacts/cleanup", func(w http.ResponseWriter, r *http.Request) {
+		if !LocalSettingsRequest(r) {
+			writeError(w, http.StatusForbidden, "请从本机设置页面清理产物")
+			return
+		}
+		result, err := s.options.Manager.CleanupArtifacts(false)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("已清理 %d 个文件，清理时发生错误：%v", result.Files, err))
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	})
 	mux.HandleFunc("GET /api/doctor", s.handleDoctor)
 	mux.HandleFunc("POST /api/check-updates", s.handleCheckUpdates)
 	mux.HandleFunc("POST /api/video/pick", s.handleVideoPick)
 	mux.HandleFunc("POST /api/video/preview", s.handleVideoPreview)
 	mux.HandleFunc("POST /api/pick-directory", s.handlePickDirectory)
-	mux.HandleFunc("POST /api/jobs/{id}/reveal", s.handleReveal)
-	mux.HandleFunc("GET /api/jobs", s.handleListJobs)
-	mux.HandleFunc("POST /api/jobs", s.handleCreateJob)
-	mux.HandleFunc("GET /api/jobs/{id}", s.handleGetJob)
-	mux.HandleFunc("POST /api/jobs/{id}/cancel", s.handleCancelJob)
-	mux.HandleFunc("POST /api/jobs/{id}/pause", s.handlePauseJob)
-	mux.HandleFunc("POST /api/jobs/{id}/resume", s.handleResumeJob)
-	mux.HandleFunc("GET /api/jobs/{id}/logs", s.handleLogs)
-	mux.HandleFunc("GET /api/jobs/{id}/events", s.handleEvents)
-	mux.HandleFunc("GET /api/jobs/{id}/tiles/{path...}", s.handleTileAsset)
+	for _, scope := range []string{"", jobs.Conversions, jobs.VideoFrames, jobs.PhotoParams} {
+		s.jobRoutes(mux, scope)
+	}
+	mux.HandleFunc("POST /api/conversions/task/create", func(w http.ResponseWriter, r *http.Request) {
+		r.SetPathValue("scope", jobs.Conversions)
+		s.handleCompatCreateTask(w, r)
+	})
 	mux.HandleFunc("POST /task/create", s.handleCompatCreateTask)
 	mux.Handle("GET /", s.staticHandler())
 	return s.authenticate(mux)
@@ -125,6 +139,10 @@ func (s *Server) staticHandler() http.Handler {
 	web := s.options.Web
 	files := http.FileServerFS(web)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			writeError(w, http.StatusNotFound, "接口不存在")
+			return
+		}
 		path := strings.TrimPrefix(r.URL.Path, "/")
 		if path == "" {
 			path = "index.html"
@@ -153,16 +171,28 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (s *Server) httpsAddress() string {
+	if t := s.options.ServiceTLS; t != nil {
+		if t.enabled.Load() {
+			return t.addr
+		}
+		return s.options.HTTPSAddr
+	}
+	return s.options.HTTPSAddr
+}
+
 func (s *Server) handleConfig(w http.ResponseWriter, _ *http.Request) {
 	payload := map[string]any{
 		"version":              s.options.Version,
 		"desktop":              s.options.Desktop,
-		"httpsAddr":            s.options.HTTPSAddr,
+		"httpsAddr":            s.httpsAddress(),
 		"updaterAvailable":     s.options.CheckUpdates != nil,
 		"videoAvailable":       s.options.FFmpeg != "",
 		"videoPickerAvailable": s.options.PickVideo != nil,
 		"pickerAvailable":      s.options.Picker != nil,
 		"revealAvailable":      s.options.Reveal != nil,
+		"queueLimits":          s.options.Manager.QueueLimits(),
+		"conversionDefaults":   s.options.Manager.ConversionDefaults(),
 		"maxParallel":          s.options.MaxParallel,
 		"dataDir":              s.options.DataDir,
 		"sidecar":              s.options.Runner.Features(),
@@ -190,7 +220,7 @@ func (s *Server) handleDoctor(w http.ResponseWriter, _ *http.Request) {
 		"platform":        runtime.GOOS + "/" + runtime.GOARCH,
 		"dataDir":         s.options.DataDir,
 		"dataDirWritable": writable,
-		"httpsAddr":       s.options.HTTPSAddr,
+		"httpsAddr":       s.httpsAddress(),
 		"sidecar":         features,
 		"note":            "转换器为按平台打包的独立二进制；App 与命令行共用随包 native 和 SDK 运行时。",
 	}
@@ -247,12 +277,41 @@ func (s *Server) handleReveal(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
+	body := http.MaxBytesReader(w, r.Body, 1<<20)
+	var input io.Reader = body
+	if r.PathValue("scope") == jobs.Conversions {
+		data, err := io.ReadAll(body)
+		var fields map[string]json.RawMessage
+		if err != nil || json.Unmarshal(data, &fields) != nil {
+			writeError(w, http.StatusBadRequest, "请求体必须是有效的 JSON 对象，且不超过 1 MiB")
+			return
+		}
+		if raw, ok := fields["options"]; ok {
+			var opts *compatTaskOptions
+			if len(fields) != 1 || json.Unmarshal(raw, &opts) != nil || opts == nil {
+				writeError(w, http.StatusBadRequest, "旧格式请求应仅包含 options 对象")
+				return
+			}
+			s.createCompatJob(w, r, *opts)
+			return
+		}
+		input = bytes.NewReader(data)
+	}
 	var request createRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder := json.NewDecoder(input)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
 		writeError(w, http.StatusBadRequest, "请求体不是有效的 JSON："+err.Error())
 		return
+	}
+	if scope := r.PathValue("scope"); scope != "" {
+		if request.Type != "" && request.QueueName() != scope {
+			writeError(w, http.StatusBadRequest, "任务类型与工具接口不一致")
+			return
+		}
+		if scope != jobs.Conversions {
+			request.Type = scope
+		}
 	}
 	job, err := s.submit(request)
 	if err != nil {
@@ -272,8 +331,8 @@ func (s *Server) submit(spec jobs.Spec) (jobs.Job, error) {
 	return s.options.Manager.Submit(spec)
 }
 
-func (s *Server) handleListJobs(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"jobs": s.options.Manager.List()})
+func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": s.options.Manager.ListQueue(r.PathValue("scope"))})
 }
 
 func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
@@ -501,13 +560,4 @@ func Listen(addr, _ string) (net.Listener, error) {
 		return nil, err
 	}
 	return listener, nil
-}
-
-// DefaultDataDir 返回各平台的默认数据目录。
-func DefaultDataDir() (string, error) {
-	base, err := os.UserConfigDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(base, "osgb-tiles-app"), nil
 }

@@ -19,7 +19,7 @@ func acquireLock(dir string) (func(), error) {
 	}
 	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		file.Close()
-		return nil, errors.New("数据目录已被另一个 osgb-tiles-app 实例占用；请先关闭该实例，或为本次运行指定其他 --data-dir")
+		return nil, errors.New("数据目录已被另一个景构实例占用；请先关闭该实例，或为本次运行指定其他 --data-dir")
 	}
 	return func() {
 		syscall.Flock(int(file.Fd()), syscall.LOCK_UN)

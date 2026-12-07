@@ -19,7 +19,7 @@ import (
 var showFrame = regexp.MustCompile(`\bn:\s*(\d+)\s+pts:\s*[-\d]+\s+pts_time:([^\s]+).*?\bs:(\d+)x(\d+)`)
 
 func inputArgs(path string) []string {
-	return []string{"-hide_banner", "-nostdin", "-nostats", "-protocol_whitelist", "file,pipe", "-f", "mov", "-i", path, "-map", "0:V:0"}
+	return []string{"-hide_banner", "-nostdin", "-nostats", "-threads", "1", "-filter_threads", "1", "-protocol_whitelist", "file,pipe", "-f", "mov", "-i", path, "-map", "0:V:0"}
 }
 func ValidInput(path string) bool {
 	if !filepath.IsAbs(path) || !strings.EqualFold(filepath.Ext(path), ".mp4") {
@@ -35,7 +35,7 @@ type FramePreview struct {
 }
 
 func Preview(ctx context.Context, ff, path string) (FramePreview, error) {
-	args := append(inputArgs(path), "-frames:v", "1", "-vf", "showinfo=checksum=0,scale=w='min(960,iw)':h=-2", "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "pipe:1")
+	args := append(inputArgs(path), "-frames:v", "1", "-vf", "showinfo=checksum=0,scale=w='min(960,iw)':h=-2", "-c:v", "mjpeg", "-threads", "1", "-q:v", "3", "-f", "image2pipe", "pipe:1")
 	cmd := exec.CommandContext(ctx, ff, args...)
 	var log bytes.Buffer
 	cmd.Stderr = &log
@@ -59,15 +59,16 @@ type Progress struct {
 	Total   int     `json:"total,omitempty"`
 }
 type Result struct {
-	SuperResolution bool   `json:"superResolution,omitempty"`
-	Fused           int    `json:"fused,omitempty"`
-	Photos          string `json:"photos"`
-	Count           int    `json:"count"`
-	Positioned      int    `json:"positioned"`
-	Tracked         int    `json:"tracked"`
-	Relative        int    `json:"relative"`
-	Width           int    `json:"width"`
-	Height          int    `json:"height"`
+	SuperResolution bool     `json:"superResolution,omitempty"`
+	Fused           int      `json:"fused,omitempty"`
+	Files           []string `json:"-"`
+	Photos          string   `json:"photos"`
+	Count           int      `json:"count"`
+	Positioned      int      `json:"positioned"`
+	Tracked         int      `json:"tracked"`
+	Relative        int      `json:"relative"`
+	Width           int      `json:"width"`
+	Height          int      `json:"height"`
 }
 type frameInfo struct {
 	index, w, h int
@@ -170,7 +171,7 @@ func exportOriginal(ctx context.Context, ff, path, dir string, selected []candid
 	if err := os.WriteFile(script, []byte(chain), 0600); err != nil {
 		return err
 	}
-	args := append(inputArgs(path), "-v", "error", "-/filter:v", script, "-fps_mode", "passthrough", "-q:v", "2", "-huffman", "default", "-f", "image2", "-start_number", "0", "%08d.jpg")
+	args := append(inputArgs(path), "-v", "error", "-/filter:v", script, "-fps_mode", "passthrough", "-threads", "1", "-q:v", "2", "-huffman", "default", "-f", "image2", "-start_number", "0", "%08d.jpg")
 	cmd := exec.CommandContext(ctx, ff, args...)
 	cmd.Dir = dir
 	if data, e := cmd.CombinedOutput(); e != nil {
@@ -308,7 +309,7 @@ func ExtractControlled(ctx context.Context, ff, path, parent string, options Opt
 	if err = ctx.Err(); err != nil {
 		return
 	}
-	if err = publishFrames(ctx, dir, parent, names); err != nil {
+	if result.Files, err = publishFrames(ctx, dir, parent, names); err != nil {
 		return
 	}
 	result.Photos = parent

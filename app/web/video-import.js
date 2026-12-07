@@ -101,7 +101,7 @@ export function setupVideoImport({ api, onSubmit }) {
     } catch (error) { status.textContent = error.message }
     finally { pick.disabled = false }
   }
-  get('open-video').onclick = () => {
+  function open() {
     dialog.showModal()
     input.focus()
     if (!loadedPath) preview()
@@ -113,10 +113,11 @@ export function setupVideoImport({ api, onSubmit }) {
     status.textContent = ''
     try {
       const spec = { type: 'video-frames', input: loadedPath, output: output.value.trim(), region, superResolution: sr.checked }
-      const job = await api('/api/jobs', { method: 'POST', body: JSON.stringify(spec) })
+      const job = await api('/api/video-frames/jobs', { method: 'POST', body: JSON.stringify(spec) })
       dialog.close()
       onSubmit(job)
     } catch (error) { status.textContent = error.message }
     finally { submitting = false; syncRun() }
   }
+  return open
 }

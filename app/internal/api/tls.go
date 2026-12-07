@@ -30,6 +30,7 @@ func NewDualProtocolListener(inner net.Listener, tlsConfig *tls.Config) net.List
 type dualProtocolListener struct {
 	net.Listener
 	tlsConfig *tls.Config
+	enabled   func() bool
 }
 
 func (l *dualProtocolListener) Accept() (net.Conn, error) {
@@ -40,10 +41,12 @@ func (l *dualProtocolListener) Accept() (net.Conn, error) {
 	return &dualProtocolConn{
 		raw:       conn,
 		tlsConfig: l.tlsConfig,
+		enabled:   l.enabled,
 	}, nil
 }
 
 type dualProtocolConn struct {
+	enabled   func() bool
 	raw       net.Conn
 	tlsConfig *tls.Config
 
@@ -86,7 +89,11 @@ func (c *dualProtocolConn) Read(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	return active.Read(p)
+	n, err := active.Read(p)
+	if _, secure := active.(*tls.Conn); secure && c.enabled != nil && !c.enabled() {
+		return 0, errors.New("HTTPS 已关闭")
+	}
+	return n, err
 }
 
 func (c *dualProtocolConn) Write(p []byte) (int, error) {
@@ -244,8 +251,8 @@ func generateSelfSignedPEM(addr string) ([]byte, []byte, error) {
 	template := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
-			CommonName:   "osgb-tiles-app",
-			Organization: []string{"osgb-tiles-app"},
+			CommonName:   "uav-tools",
+			Organization: []string{"uav-tools"},
 		},
 		NotBefore:             now.Add(-time.Hour),
 		NotAfter:              now.AddDate(10, 0, 0),

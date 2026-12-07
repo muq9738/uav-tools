@@ -9,6 +9,7 @@
 | GET | `/api/doctor` | 数据目录写入、HTTPS 兼容地址与 native 能力检查 |
 | POST | `/api/check-updates` | 触发桌面端签名自动更新检查（非桌面模式返回 501） |
 | POST | `/api/jobs` | 创建任务 |
+| POST | `/api/conversions/jobs` | 格式转换专用队列；支持原 `options` 请求体和扁平任务参数 |
 | POST | `/task/create` | 兼容外部切片任务接口（`options.inputPath`/`outputPath`/`settings` → 201 Created） |
 | GET | `/api/jobs` | 任务列表 |
 | GET | `/api/jobs/{id}` | 任务详情与最终报告 |
@@ -21,6 +22,25 @@
 | POST | `/api/pick-directory` | 桌面目录选择；无桌面支持 501 |
 | POST | `/api/jobs/{id}/reveal` | 打开输出目录；无桌面支持 501，目录未创建 409 |
 
+## 本机服务与证书设置
+
+下列接口要求本机回环连接、回环 Host 和 `X-Jinggou-Settings: 1` 请求头。浏览器通过同源页面访问。启用 `--token` 时还需要访问令牌。
+
+| 方法 | 路径 | 请求或结果 |
+| --- | --- | --- |
+| POST | `/api/artifacts/cleanup` | 手动清理所有成功任务登记的产物，返回 `files`、`bytes` 和 `skipped` |
+| GET | `/api/settings/tls` | 查询开关与实际监听地址 |
+| PUT | `/api/settings/tls` | `{"enabled":false}` 或 `{"enabled":true}`，成功后立即生效并持久化 |
+| POST | `/api/settings/tls/test` | `{"url":"https://localhost:42225"}`，验证 TLS 握手、证书链和主机名，成功返回 `{"ok":true}` |
+
+景构在启动时检查一次，此后每 24 小时按任务完成时间清理超过 7 天的产物。手动清理包含最近 7 天。格式转换和照片补参登记独立输出目录中的文件，视频抽帧只登记本次新建的照片。清理保留任务记录、日志、升级前没有清单的产物，以及大小或修改时间发生变化的文件。正在被任务使用的目录会推迟到下次检查。
+
+没有保存过开关时沿用当前启动模式的默认值。关闭兼容端口的 HTTPS 后，原端口继续接受 HTTP 请求，已启动的任务继续执行。显式启动的仅 TLS 主监听器由 `--tls` 或 `--tls-cert` / `--tls-key` 控制。
+
+默认数据目录为系统配置目录下的 `uav-tools`。首次升级会迁移旧目录中的任务、日志及检查点。服务证书自动生成并复用；本机建模工作进程自动使用当前服务证书验证 HTTPS，远端服务仍需提供受信任且主机名匹配的证书。
+
+## 任务创建
+
 创建示例：
 
 ```json
@@ -29,9 +49,23 @@
 
 可选字段还包括 `name`（任务显示名称；缺省或为 `out`/`terra_osgbs` 等通用目录名时自动从输入/输出路径提取项目名）、`preview`（`/api/jobs` 默认 false，`/task/create` 兼容接口默认 true；同一任务额外生成独立 `preview/` 轻量预览，主产物不变，传 `settings.preview: false` 可关闭）、`overwrite`（`/api/jobs` 默认 false，`/task/create` 兼容接口默认 true；开启时会在提交前同步清空已有非空输出目录以兼容上游重跑覆盖行为，传 `settings.overwrite: false` 可关闭；仍拒绝覆盖输入目录、根目录、符号链接及进行中任务占用的目录）、`embedTextures`（默认 false；将贴图直接内嵌在 GLB `bufferView` 中减少 HTTP 请求，`/task/create` 兼容接口默认开启并默认使用 `draco` 压缩以优化首帧加载）、`rebuildTop`（默认 false）、`topSealDistance`（重建顶层前的边界焊缝距离，0..2 米，默认 2，0 表示不焊）、`textureFormat`（默认 `original`，另支持 `uastc` / `etc1s`）、`dracoSpeed`（默认 5，支持 0/5/10）；`geometry` 另支持 `draco`。这些选项及组合明确有损，保留保真默认；Top 只新增祖先，不删除原子树。参数会持久化并进入 native 检查点身份；旧任务 Spec 缺省字段按保真默认解释，转换器版本或二进制变化的检查点仍按身份合同拒绝复用。
 
-App 根据可用逻辑 CPU 数选择同时运行的任务数：达到 4 个时默认 2 个任务，少于 4 个时默认 1 个，其余任务排队。`--max-parallel N` 可覆盖此设置，`/api/config` 的 `maxParallel` 返回实际值。每个任务默认使用 2 个转换线程，内存预算按任务分别计算。并行任务可读取同一输入，各自需要独立的输出目录。
+新客户端分别向 `/api/conversions/jobs`（格式转换）、`/api/video-frames/jobs`（视频抽帧）、`/api/photo-params/jobs`（图片补参）POST 提交或 GET 列表。路由决定工具，`type` 可省略。各工具在自己的路径下支持 `/{id}`、`/{id}/logs`、`/{id}/events` 和暂停、继续、取消、打开目录。跨工具 ID 返回 404。工作台用 `GET /api/jobs` 汇总历史。旧的 `/api/jobs` 和 `/task/create` 继续按类型投递；兼容切片请求也支持 `/api/conversions/task/create`。
 
-input 可以是目录或索引 `.osgb`。除了 input/output 均可省略：默认 threads=2、geometry=meshopt、memoryBudgetMiB=0、texturePixels=false；坐标由 native 读取 metadata。0 预算代表不限，不保证单文件峰值。未知字段与无效参数返回 400。
+三条 FIFO 独立调度。格式转换默认并行 1 个，可用逻辑 CPU 达到 4 个时为 2 个；`--max-parallel` 仅调整转换队列。视频和补参各自固定一个执行名额。转换默认每任务 1–2 个线程，内存软预算取物理内存的一半除以转换名额，每任务最多 2048 MiB。单个大文件可以超过软预算。视频限制解码、滤镜和编码各一个线程，补参逐张处理。`GET /api/config` 返回 `queueLimits` 和 `conversionDefaults`。三类任务仍需使用独立输出目录。
+
+扁平格式的 `input` 可以是目录或索引 `.osgb`。`threads` 和 `memoryBudgetMiB` 省略或为 0 时使用上述主机默认值，`geometry` 默认为 `meshopt`，`texturePixels` 默认为 false。坐标缺省时由 native 读取 metadata。扁平格式的未知字段与无效参数返回 400。
+
+### Codev 8.1 格式转换
+
+原接口为 `POST /task/create`。相同的旧请求也可以直接提交到 `POST /api/conversions/jobs`。两个地址的 `options` 形式都返回 HTTP 201，以及 `id`、`name`、`state` 和 `job`；用 `GET /api/conversions/jobs/{id}` 查询进度与报告。新版地址也接受上面的扁平格式，直接返回任务对象。每个请求选用其中一种格式。
+
+```json
+{"options":{"type":"TiltModelSlicing","name":"site-01","isPublish":true,"inputPath":"D:/survey/osgb","outputPath":"D:/survey/tiles","settings":{"srs":"EPSG:32651","srsOrigin":"500000,0,10","is3DTiles1_1":true,"noLight":false,"textureFormat":"default","vertexCompressionLevel":0,"backFaceCulling":true,"isRebuildTop":true,"mandatoryDoubleSide":false,"computedNormal":false,"vertexCompress":true,"maxConcurrency":32}}}
+```
+
+`settings.srs`、`srsOrigin`、`isRebuildTop`、`textureFormat`、`vertexCompress`、`maxConcurrency`、`preview`、`overwrite` 沿用旧映射。`maxConcurrency` 设置单项转换线程数，上限为 64；省略时按主机配置分配。`isPublish`、`is3DTiles1_1`、`noLight`、`vertexCompressionLevel`、`backFaceCulling`、`mandatoryDoubleSide`、`computedNormal` 为历史透传字段，服务接收这些值，当前转换器没有逐项开关。旧 `options` 形式默认启用预览和覆盖，扁平请求默认关闭两项。
+
+Codev 8.1 配置 `JINGGOU_URL`（服务根地址）后向 `/api/conversions/jobs` 提交，沿任务 ID 等待成功，再检查 `tileset.json`。未配置时使用原切片服务的 `/task/create` 和原来的落盘完成判定。
 
 任务状态：queued、running、pausing、paused、succeeded、failed、canceled。暂停不是终态，只有 succeeded、failed、canceled 是终态。`succeeded` 是完整转换执行成功，不代表画质与性能验收通过。`progress.source` 为 converter，done 是 native 已处理工作项，total=0 表示未知，此时应显示处理数而不是虚构百分比。
 
@@ -51,7 +85,7 @@ SSE 含 state/progress/log 等通知及任务快照，连接在 paused 时保持
 
 ## 视频抽帧
 
-桌面、浏览器、`--headless` 使用同一队列。`GET /api/config` 的 `videoAvailable` 表示随包 FFmpeg 是否可用。通过 HTTP 或 HTTPS 向 `POST /api/jobs` 提交以下 JSON，服务返回 `201` 和任务对象，再用 `id` 查询进度、日志、SSE 和结果。
+桌面、浏览器、`--headless` 使用同一队列。`GET /api/config` 的 `videoAvailable` 表示随包 FFmpeg 是否可用。通过 HTTP 或 HTTPS 向 `POST /api/video-frames/jobs` 提交以下 JSON，服务返回 `201` 和任务对象，再用 `id` 查询进度、日志、SSE 和结果。
 
 ```json
 {"type":"video-frames","input":"/data/flight.mp4","output":"/data/photos","region":{"x":0.2,"y":0.1,"w":0.4,"h":0.3}}
@@ -67,13 +101,13 @@ SSE 含 state/progress/log 等通知及任务快照，连接在 paused 时保持
 
 `superResolution: true` 开启 2× 多帧超分。兼容接口使用 `options.settings.superResolution`。省略或传 `false` 时导出原尺寸照片。超分使用相同的选帧时间点，每张最多使用前后各两帧，在中心帧坐标系内配准并融合亮度细节。弱纹理、运动过快或匹配不可靠的区域使用中心帧插值。1080p 输出为 3840 × 2160，文件名包含 `_sr2x`。超分阶段 `progress.stage=super-resolution`，成功报告的 `superResolution` 为 `true`，`fused` 为至少有一个区域采用邻帧信息的照片数，缺省为零。
 
-兼容接口的可选目标框位于 `options.settings.region`。抽帧允许选择已有照片的目录，禁止 `overwrite:true`。两类任务共用并发数和输出目录占用检查。任务提交后，关闭页面或断开连接均可继续执行。
+兼容接口的可选目标框位于 `options.settings.region`。抽帧允许选择已有照片的目录，禁止 `overwrite:true`。各工具独立执行，输出目录占用检查覆盖全部工具。任务提交后，关闭页面或断开连接均可继续执行。
 
 选帧阶段 `progress.stage=select`，`done` 是目前选中的帧数，导出阶段 `stage=export`，`total` 是待导出的照片数。暂停时保存跟踪状态与已选帧，继续后从已保存的选帧位置恢复。导出阶段暂停后会重新编码本次选定的帧。成功后的 `report` 包含 `photos`（输出目录）、`count`、`width`、`height`、`positioned`、`tracked` 和 `relative`。其中后三项分别统计带定位、按目标选区评分和使用相对高程的照片数量。
 
 ## Photo metadata preparation
 
-Desktop and HTTP(S) clients share the same queue. Check `sidecar.photoParams` in `GET /api/config` before submitting a job to `POST /api/jobs`. Supply a source photo directory and a separate output directory that is empty or does not yet exist. Both paths must be accessible to the server.
+Desktop and HTTP(S) clients share the photo preparation queue. Check `sidecar.photoParams` in `GET /api/config` before submitting a job to `POST /api/photo-params/jobs`. Supply a source photo directory and a separate output directory that is empty or does not yet exist. Both paths must be accessible to the server.
 
 ```json
 {"type":"photo-params","input":"D:/flight/originals","output":"D:/flight/prepared","forceGimbal":false}

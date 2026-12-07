@@ -1,5 +1,22 @@
 # 更新日志
 
+## 0.6.24
+
+- Ship the three tool-specific job lists and their header creation buttons together with sparse orthophoto rendering.
+- Clean registered job outputs from Settings or automatically on startup and every 24 hours after seven days of retention.
+
+## 0.6.23
+
+- Skip rasterization of empty orthophoto tiles in widely separated surveys while preserving the full extent, resolution, and pixel values.
+
+## 0.6.22
+
+- Generate and trust the local HTTPS service certificate automatically. The settings page includes an HTTPS switch and a connection test.
+- Store application data under `uav-tools`. On first launch, migrate existing history, logs and checkpoints while retaining the original directory as a backup.
+
+- Open each tool in its own task list and create a job from its header. The workbench shows the combined history.
+- Run conversion, video frame extraction, and photo metadata preparation in independent queues with dedicated HTTP(S) routes. Apply host-aware conversion thread and memory defaults and bound video codec concurrency.
+
 ## 0.6.21
 
 - Prepare photo metadata from the desktop or over HTTP(S). Jobs read JPEG and MPO files, apply eligible gimbal corrections, and save the prepared photos in a separate directory.

@@ -10,7 +10,7 @@ const parameters = new URLSearchParams(location.search);
 const jobId = parameters.get('job') || '';
 const token = parameters.get('token') || '';
 const authHeaders = token ? { Authorization: `Bearer ${token}` } : {};
-const tilesetURL = `/api/jobs/${encodeURIComponent(jobId)}/tiles/preview/tileset.json`;
+const tilesetURL = `/api/conversions/jobs/${encodeURIComponent(jobId)}/tiles/preview/tileset.json`;
 const $ = selector => document.querySelector(selector);
 const loadStarted = performance.now();
 const weakHardware = (navigator.hardwareConcurrency || 4) <= 4 || (navigator.deviceMemory || 8) <= 4;
@@ -244,7 +244,7 @@ function onControlsChange() {
 async function loadJobName() {
   if (!jobId) return;
   try {
-    const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { headers: authHeaders });
+    const response = await fetch(`/api/conversions/jobs/${encodeURIComponent(jobId)}`, { headers: authHeaders });
     if (!response.ok) return;
     const job = await response.json();
     const output = String(job.spec?.output || '').replace(/[\\/]+$/, '');

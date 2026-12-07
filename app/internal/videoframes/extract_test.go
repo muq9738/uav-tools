@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -72,7 +73,11 @@ func TestExtractionWithTimedGPS(t *testing.T) {
 	control.Resume = true
 	// Reusing the complete run's output checks image bytes as well as frame times.
 	repeated, err := ExtractControlled(ctx, ff, path, photos, Options{Region: &roi}, control, nil)
-	if err != nil || repeated != result {
+	if len(result.Files) != result.Count || len(repeated.Files) != 0 {
+		t.Fatal("仅应登记本次新建的帧文件")
+	}
+	result.Files = nil
+	if err != nil || !reflect.DeepEqual(repeated, result) {
 		t.Fatalf("repeat: %+v %v", repeated, err)
 	}
 	files, err := os.ReadDir(photos)
@@ -137,7 +142,7 @@ func TestPublishConflictPreservesExistingFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := publishFrames(context.Background(), stage, photos, names); err == nil {
+	if _, err := publishFrames(context.Background(), stage, photos, names); err == nil {
 		t.Fatal("missing conflict")
 	}
 	for name, want := range map[string]string{"a.jpg": "frame", "c.jpg": "other"} {

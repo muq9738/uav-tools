@@ -118,6 +118,16 @@ func (e *Exec) Features() Features {
 			detail := err.Error()
 			var exitErr *exec.ExitError
 			if errors.As(err, &exitErr) {
+				if runtime.GOOS == "windows" {
+					switch uint32(exitErr.ExitCode()) {
+					case 0xc0000139:
+						detail = "Windows 找不到依赖 DLL 的函数入口（0xC0000139）"
+					case 0xc0000135:
+						detail = "Windows 找不到依赖 DLL（0xC0000135）"
+					case 0xc000007b:
+						detail = "Windows 无法加载 EXE 或 DLL，其格式或架构不匹配（0xC000007B）"
+					}
+				}
 				if stderr := strings.TrimSpace(string(exitErr.Stderr)); stderr != "" {
 					detail += "（" + stderr + "）"
 				}
@@ -176,7 +186,7 @@ func (e *Exec) extractVideo(ctx context.Context, spec jobs.Spec, control jobs.Co
 	}
 	data, err := json.Marshal(report)
 	sink.Log("info", fmt.Sprintf("已导出 %d 张 %d×%d 照片，%d 张带定位", report.Count, report.Width, report.Height, report.Positioned))
-	return jobs.Result{Report: data}, err
+	return jobs.Result{Report: data, FrameFiles: report.Files}, err
 }
 
 func (e *Exec) Convert(ctx context.Context, spec jobs.Spec, control jobs.Control, sink jobs.Sink) (jobs.Result, error) {

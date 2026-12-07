@@ -68,6 +68,18 @@ func newTestServer(t *testing.T, options Options) (*httptest.Server, *jobs.Manag
 	return httpServer, options.Manager
 }
 
+func TestArtifactCleanupRequiresLocalSettingsRequest(t *testing.T) {
+	server, _ := newTestServer(t, Options{})
+	url := server.URL + "/api/artifacts/cleanup"
+	if status, _ := postJSON(t, url, nil); status != http.StatusForbidden {
+		t.Fatalf("缺少设置请求头，收到 %d", status)
+	}
+	status, result := postJSON(t, url, nil, "X-Jinggou-Settings", "1")
+	if status != http.StatusOK || result["files"] != float64(0) {
+		t.Fatalf("空任务列表清理结果 %d %v", status, result)
+	}
+}
+
 func getJSON(t *testing.T, url string, headers ...string) (int, map[string]any) {
 	t.Helper()
 	request, err := http.NewRequest(http.MethodGet, url, nil)
