@@ -20,11 +20,12 @@ type Control struct {
 // Save the tracker and unfinished selection window as well as the winning frames.
 // Resuming in the middle of a pan must produce the same selection as a continuous run.
 type selectionCheckpoint struct {
-	Selector     selector
-	NextFrame    int
-	ScanComplete bool
-	Size         int64
-	Modified     time.Time
+	Selector      selector
+	NextFrame     int
+	Width, Height int
+	ScanComplete  bool
+	Size          int64
+	Modified      time.Time
 }
 
 func (c Control) load(path string) (selectionCheckpoint, error) {

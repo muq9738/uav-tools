@@ -226,7 +226,7 @@ func (tile *tileAccumulator) project(base []byte, stride int, other *image.YCbCr
 
 // Back-project neighbouring luminance samples onto the doubled reference grid.
 // The residual is measured at each sample's actual subpixel position. Chroma
-// and unmatched areas retain the centre frame interpolation.
+// and unmatched areas derive exclusively from the centre frame.
 func fuse2x(ctx context.Context, ref *image.YCbCr, neighbors []*image.YCbCr) (*image.YCbCr, bool, error) {
 	w, h := ref.Rect.Dx(), ref.Rect.Dy()
 	dst := image.NewYCbCr(image.Rect(0, 0, 2*w, 2*h), image.YCbCrSubsampleRatio420)
@@ -274,6 +274,9 @@ func fuse2x(ctx context.Context, ref *image.YCbCr, neighbors []*image.YCbCr) (*i
 				}
 			}
 		}
+	}
+	if err := refineLuminance(ctx, ref, dst); err != nil {
+		return nil, false, err
 	}
 	return dst, used, nil
 }

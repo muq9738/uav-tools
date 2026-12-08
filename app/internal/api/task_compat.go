@@ -28,6 +28,7 @@ type compatTaskOptions struct {
 type compatTaskSettings struct {
 	ForceGimbal            bool                `json:"forceGimbal"`
 	SuperResolution        bool                `json:"superResolution"`
+	Fit4K                  bool                `json:"fit4K"`
 	Region                 *videoframes.Region `json:"region"`
 	SRS                    string              `json:"srs"`
 	SRSOrigin              string              `json:"srsOrigin"`
@@ -84,7 +85,7 @@ func mapCompatToSpec(opts compatTaskOptions) jobs.Spec {
 	settings := opts.Settings
 	kind := strings.ToLower(strings.TrimSpace(opts.Type))
 	if kind == jobs.VideoFrames || kind == jobs.PhotoParams {
-		return jobs.Spec{Type: kind, ForceGimbal: settings.ForceGimbal, Name: opts.Name, Input: strings.TrimSpace(opts.InputPath), Output: strings.TrimSpace(opts.OutputPath), Region: settings.Region, SuperResolution: settings.SuperResolution, Overwrite: settings.Overwrite != nil && *settings.Overwrite}
+		return jobs.Spec{Type: kind, ForceGimbal: settings.ForceGimbal, Name: opts.Name, Input: strings.TrimSpace(opts.InputPath), Output: strings.TrimSpace(opts.OutputPath), Region: settings.Region, SuperResolution: settings.SuperResolution, Fit4K: settings.Fit4K, Overwrite: settings.Overwrite != nil && *settings.Overwrite}
 	}
 
 	// 默认采用 Draco 压缩 + GLB 内嵌原始贴图 + 同步生成轻量预览，并允许清空覆盖已有输出目录，

@@ -99,7 +99,9 @@ SSE 含 state/progress/log 等通知及任务快照，连接在 paused 时保持
 {"options":{"type":"video-frames","inputPath":"/data/flight.mp4","outputPath":"/data/photos"}}
 ```
 
-`superResolution: true` 开启 2× 多帧超分。兼容接口使用 `options.settings.superResolution`。省略或传 `false` 时导出原尺寸照片。超分使用相同的选帧时间点，每张最多使用前后各两帧，在中心帧坐标系内配准并融合亮度细节。弱纹理、运动过快或匹配不可靠的区域使用中心帧插值。1080p 输出为 3840 × 2160，文件名包含 `_sr2x`。超分阶段 `progress.stage=super-resolution`，成功报告的 `superResolution` 为 `true`，`fused` 为至少有一个区域采用邻帧信息的照片数，缺省为零。
+`superResolution: true` 开启 2× 多帧超分。兼容接口使用 `options.settings.superResolution`。省略或传 `false` 时导出原尺寸照片。超分使用相同的选帧时间点，每张最多使用前后各两帧，在中心帧坐标系内配准并融合亮度细节。弱纹理、运动过快或匹配不可靠的区域只使用中心帧。融合后对亮度做三轮参考帧反投影，使放大结果按 2 × 2 像素取平均后更接近中心帧。1080p 输出为 3840 × 2160，文件名包含 `_sr2x`。超分阶段 `progress.stage=super-resolution`，成功报告的 `superResolution` 为 `true`，`fused` 为至少有一个区域采用邻帧信息的照片数，缺省为零。
+
+`fit4K: true` 启用面向建模的 UHD 照片导出，优先于 `superResolution`。小于 3840 × 2160（竖屏 2160 × 3840）的素材先做多帧融合，再等比缩放到边界，生成 `_4k` JPEG。任一边已达到对应边界时保留原尺寸。报告包含 `fit4K: true`、实际 `width`、`height` 和融合计数。兼容接口使用 `options.settings.fit4K`。
 
 兼容接口的可选目标框位于 `options.settings.region`。抽帧允许选择已有照片的目录，禁止 `overwrite:true`。各工具独立执行，输出目录占用检查覆盖全部工具。任务提交后，关闭页面或断开连接均可继续执行。
 

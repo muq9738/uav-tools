@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.6.25
+
+- Refine upscaled JPEG luminance with three reference-frame back-projection passes after multi-frame fusion.
+- Support aspect-preserving UHD JPEG export with `fit4K`, retaining the original dimensions for footage already at the UHD boundary.
+
 ## 0.6.24
 
 - Ship the three tool-specific job lists and their header creation buttons together with sparse orthophoto rendering.

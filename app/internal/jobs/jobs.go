@@ -49,6 +49,7 @@ type Spec struct {
 	Type            string              `json:"type,omitempty"`
 	ForceGimbal     bool                `json:"forceGimbal,omitempty"`
 	SuperResolution bool                `json:"superResolution,omitempty"`
+	Fit4K           bool                `json:"fit4K,omitempty"`
 	Region          *videoframes.Region `json:"region,omitempty"`
 	Name            string              `json:"name,omitempty"`
 	Input           string              `json:"input"`
@@ -1009,7 +1010,7 @@ func normalize(spec Spec) (Spec, error) {
 		return Spec{}, err
 	}
 	if spec.Type == PhotoParams {
-		if spec.Region != nil || spec.SuperResolution || spec.Overwrite {
+		if spec.Region != nil || spec.SuperResolution || spec.Fit4K || spec.Overwrite {
 			return Spec{}, errors.New("图片补参不接受选区、超分或覆盖选项")
 		}
 		input, err = filepath.EvalSymlinks(input)
@@ -1068,7 +1069,7 @@ func normalize(spec Spec) (Spec, error) {
 		}
 		return spec, nil
 	}
-	if spec.Type != "" || spec.Region != nil || spec.SuperResolution {
+	if spec.Type != "" || spec.Region != nil || spec.SuperResolution || spec.Fit4K {
 		return Spec{}, errors.New("任务类型或选区不适用于格式转换")
 	}
 	info, err := os.Stat(input)

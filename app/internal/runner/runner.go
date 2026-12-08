@@ -162,7 +162,7 @@ func (e *Exec) extractVideo(ctx context.Context, spec jobs.Spec, control jobs.Co
 		return jobs.Result{ExitCode: 1}, errors.New("缺少随包 FFmpeg")
 	}
 	lastStage := ""
-	report, err := videoframes.ExtractControlled(ctx, e.FFmpeg, spec.Input, spec.Output, videoframes.Options{Region: spec.Region, SuperResolution: spec.SuperResolution}, videoframes.Control(control), func(p videoframes.Progress) {
+	report, err := videoframes.ExtractControlled(ctx, e.FFmpeg, spec.Input, spec.Output, videoframes.Options{Region: spec.Region, SuperResolution: spec.SuperResolution, Fit4K: spec.Fit4K}, videoframes.Control(control), func(p videoframes.Progress) {
 		if p.Phase != lastStage {
 			if p.Phase == "select" {
 				sink.Log("info", "正在分析视频并选择清晰帧")

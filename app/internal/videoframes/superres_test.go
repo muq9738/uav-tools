@@ -8,6 +8,38 @@ import (
 	"testing"
 )
 
+func TestBackProjectionAgainstBoxSampledScene(t *testing.T) {
+	const w, h = 39, 31
+	scene := func(x, y int) float64 {
+		return 128 + 42*math.Sin(0.83*float64(x)+0.3*float64(y)) + 33*math.Cos(0.92*float64(y))
+	}
+	ref := image.NewYCbCr(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio420)
+	for y := range h {
+		for x := range w {
+			sum := scene(2*x, 2*y) + scene(2*x+1, 2*y) + scene(2*x, 2*y+1) + scene(2*x+1, 2*y+1)
+			ref.Y[y*ref.YStride+x] = byte(math.Round(sum / 4))
+		}
+	}
+	out, used, err := fuse2x(context.Background(), ref, nil)
+	if err != nil || used {
+		t.Fatalf("reference-only reconstruction: neighbor used=%t, err=%v", used, err)
+	}
+	base := make([]byte, len(out.Y))
+	doublePlane(ref.Y, ref.YStride, w, h, base, out.YStride)
+	var before, after float64
+	for y := range 2 * h {
+		for x := range 2 * w {
+			p := y*out.YStride + x
+			before += math.Pow(float64(base[p])-scene(x, y), 2)
+			after += math.Pow(float64(out.Y[p])-scene(x, y), 2)
+		}
+	}
+	t.Logf("2x luminance RMSE: interpolation %.2f, refined %.2f", math.Sqrt(before/float64(len(base))), math.Sqrt(after/float64(len(base))))
+	if after >= before/2 {
+		t.Fatal("reference-frame refinement did not recover the box-sampled scene")
+	}
+}
+
 func TestSubpixelFusionAgainstKnownScene(t *testing.T) {
 	const w, h = 161, 123
 	// Band-limited detail with independent texture in both directions. Render

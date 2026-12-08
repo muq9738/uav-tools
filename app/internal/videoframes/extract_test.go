@@ -14,6 +14,19 @@ import (
 	"time"
 )
 
+func TestFit4KSize(t *testing.T) {
+	for _, dims := range [][4]int{
+		{1280, 720, 3840, 2160}, {1920, 1080, 3840, 2160}, {2560, 1440, 3840, 2160},
+		{1440, 2560, 2160, 3840}, {2048, 1080, 3840, 2025}, {1600, 1200, 2880, 2160},
+		{3840, 2160, 3840, 2160}, {5120, 2880, 5120, 2880},
+	} {
+		w, h := fit4KSize(dims[0], dims[1])
+		if w != dims[2] || h != dims[3] {
+			t.Errorf("fit4KSize(%d,%d) = %d×%d, want %d×%d", dims[0], dims[1], w, h, dims[2], dims[3])
+		}
+	}
+}
+
 func TestExtractionWithTimedGPS(t *testing.T) {
 	ff, err := exec.LookPath("ffmpeg")
 	if err != nil {

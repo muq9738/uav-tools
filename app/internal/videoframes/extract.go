@@ -59,6 +59,7 @@ type Progress struct {
 	Total   int     `json:"total,omitempty"`
 }
 type Result struct {
+	Fit4K           bool     `json:"fit4K,omitempty"`
 	SuperResolution bool     `json:"superResolution,omitempty"`
 	Fused           int      `json:"fused,omitempty"`
 	Files           []string `json:"-"`
@@ -132,6 +133,7 @@ func scan(ctx context.Context, ff, path string, state *selectionCheckpoint, cont
 		}
 		s.add(pixels, f.w, f.h, candidate{Index: first + f.index, MS: f.ms})
 		state.NextFrame = first + f.index + 1
+		state.Width, state.Height = f.w, f.h
 		if f.index%10 == 0 {
 			progress(Progress{Phase: "select", Seconds: float64(f.ms) / 1000, Count: len(s.Selected)})
 			if readErr = control.pause(state); readErr != nil {
@@ -183,6 +185,7 @@ func exportOriginal(ctx context.Context, ff, path, dir string, selected []candid
 type Options struct {
 	Region          *Region
 	SuperResolution bool
+	Fit4K           bool
 }
 
 func Extract(ctx context.Context, ff, path, parent string, roi *Region, progress func(Progress)) (Result, error) {
@@ -232,9 +235,16 @@ func ExtractControlled(ctx context.Context, ff, path, parent string, options Opt
 	if len(s.Selected) < 2 {
 		return result, fmt.Errorf("只有一个有效视角，无法用于多视角建模")
 	}
-	if options.SuperResolution {
+	var targetW, targetH int
+	upscale := options.SuperResolution
+	if options.Fit4K {
+		targetW, targetH = fit4KSize(state.Width, state.Height)
+		upscale = targetW > state.Width || targetH > state.Height
+		result.Fit4K = true
+	}
+	if upscale {
 		progress(Progress{Phase: "super-resolution", Total: len(s.Selected)})
-		result.Fused, err = exportSuperResolved(ctx, ff, path, dir, &state, control, progress)
+		result.Fused, err = exportSuperResolved(ctx, ff, path, dir, &state, control, progress, targetW, targetH)
 		result.SuperResolution = true
 	} else {
 		progress(Progress{Phase: "export", Total: len(s.Selected)})
@@ -247,7 +257,9 @@ func ExtractControlled(ctx context.Context, ff, path, parent string, options Opt
 	cues := subtitles(ctx, ff, path)
 	ci := 0
 	stem := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-	if options.SuperResolution {
+	if options.Fit4K && upscale {
+		stem += "_4k"
+	} else if upscale {
 		stem += "_sr2x"
 	}
 	names := make([]string, 0, len(s.Selected))
