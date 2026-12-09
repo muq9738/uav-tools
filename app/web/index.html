@@ -117,15 +117,15 @@
         <h1>智图联动</h1>
       </header>
       <section class="settings-section" aria-labelledby="terra-link-heading">
-        <h2 id="terra-link-heading">codev 与 DJI Terra 联动</h2>
+        <h2 id="terra-link-heading">DJI Terra 5.0.2 接口</h2>
         <div class="settings-panel">
           <div class="setting-line">
             <div><label for="terra-link-enabled">由景构操作 Terra</label><p id="terra-link-mode"></p></div>
             <input type="checkbox" role="switch" class="switch" id="terra-link-enabled" aria-describedby="terra-link-mode" disabled>
           </div>
           <form class="setting-line" id="terra-link-form">
-            <div><label for="terra-link-webhook">报错 webhook</label><p>填写后，codev 的报错按原告警卡片格式推送到该飞书群机器人；留空则不推送。</p></div>
-            <div class="row link-webhook"><input id="terra-link-webhook" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"><button class="secondary" id="terra-link-save" disabled>保存</button><button type="button" class="secondary" id="terra-link-test" disabled>发送测试</button></div>
+            <div><label for="terra-link-webhook">报错 webhook</label><p>填写接收地址后，景构会通过 HTTP POST 推送错误通知。</p></div>
+            <div class="row link-webhook"><input id="terra-link-webhook" type="url" placeholder="https://example.com/webhook"><button class="secondary" id="terra-link-save" disabled>保存</button><button type="button" class="secondary" id="terra-link-test" disabled>发送测试</button></div>
           </form>
           <p id="terra-link-status" role="status" aria-live="polite"></p>
         </div>
@@ -135,7 +135,7 @@
           <h2 id="terra-link-runs-heading">任务节点 <span id="terra-link-count" class="count">0</span></h2>
           <div class="search">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-3.6-3.6"/></svg>
-            <input id="terra-link-search" type="search" placeholder="搜索任务 ID、名称或环境" aria-label="搜索联动任务">
+            <input id="terra-link-search" type="search" placeholder="搜索任务 ID、名称或接入程序" aria-label="搜索联动任务">
           </div>
         </div>
         <div id="terra-link-runs" class="link-runs"></div>
@@ -151,12 +151,12 @@
         <h2 id="cleanup-heading">任务产物</h2>
         <div class="settings-panel">
           <div class="setting-line">
-            <div><h3>自动清理</h3><p>启动时检查，此后每 24 小时清理一次过期产物。</p></div>
-            <div class="retention">保留 <strong>7</strong> 天</div>
+            <div><label for="retention-days">保留天数</label><p>启动时及每 24 小时自动清理超过保留期限的产物。</p></div>
+            <select id="retention-days" disabled><option value="1">1 天</option><option value="7" selected>7 天</option><option value="30">30 天</option></select>
           </div>
           <div class="setting-line">
-            <div><h3>手动清理</h3><p>清理成功任务登记的输出文件，包括最近 7 天的产物。</p></div>
-            <button id="cleanup-artifacts" class="cleanup-action" aria-haspopup="dialog">清理全部产物…</button>
+            <div><h3>手动清理</h3><p>按所选期限清理抽帧、图片补参和格式转换产物，包括联动任务生成的这些文件。Terra 原生工程由 Terra 管理。</p></div>
+            <button id="cleanup-artifacts" class="cleanup-action" aria-haspopup="dialog" disabled>一键清理…</button>
           </div>
           <p id="cleanup-status" role="status" aria-live="polite"></p>
         </div>
@@ -188,8 +188,8 @@
 
 <dialog id="cleanup-dialog" class="dialog small" aria-labelledby="cleanup-title" aria-describedby="cleanup-description">
   <div class="form-content">
-    <h2 id="cleanup-title">清理全部任务产物？</h2>
-    <p id="cleanup-description">将删除所有成功任务登记的输出文件，包括最近 7 天的产物。删除后无法恢复。</p>
+    <h2 id="cleanup-title">清理过期产物？</h2>
+    <p id="cleanup-description"></p>
   </div>
   <div class="dialog-foot">
     <button type="button" data-close="cleanup-dialog" autofocus>取消</button>

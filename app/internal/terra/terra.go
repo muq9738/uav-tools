@@ -42,6 +42,7 @@ type Mission struct {
 // State is "queued" for a new submission or "exists" when a mission with the same name already exists.
 type Receipt struct {
 	Mission
+	Run    string `json:"run,omitempty"`
 	State  string `json:"state"`
 	Images int    `json:"images,omitempty"`
 }

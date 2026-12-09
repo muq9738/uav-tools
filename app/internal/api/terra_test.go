@@ -75,13 +75,16 @@ func TestTerraLinkRoutes(t *testing.T) {
 	if status != 200 || run["state"] != "running" {
 		t.Fatalf("event: %d %v", status, run)
 	}
+	if status, _ := do("POST", "/events", `{"run":"c1","taskId":"2798","node":"reconstruct","state":"succeeded"}`, nil); status != http.StatusBadRequest {
+		t.Fatalf("external update of observed Terra stage: %d", status)
+	}
 	status, alert := do("POST", "/alerts", `{"run":"c1","env":"e","taskId":"2798","message":"图片下载失败"}`, nil)
 	if status != 200 || alert["webhook"] != "off" {
 		t.Fatalf("alert: %d %v", status, alert)
 	}
 	status, all := do("GET", "", "", nil)
 	runs, _ := all["runs"].([]any)
-	if status != 200 || len(runs) != 1 || len(all["nodes"].([]any)) != 15 || all["settings"].(map[string]any)["enabled"] != true {
+	if status != 200 || len(runs) != 1 || len(all["nodes"].([]any)) != len(terralink.Nodes) || all["settings"].(map[string]any)["enabled"] != true {
 		t.Fatalf("overview: %d %v", status, all)
 	}
 }
@@ -123,9 +126,33 @@ func TestWatchReconstruction(t *testing.T) {
 	if n := runs["bad"].Nodes["reconstruct"]; n.State != "failed" || runs["bad"].State != "failed" || len(runs["bad"].Alerts) != 1 || runs["bad"].Alerts[0].Webhook != "sent" {
 		t.Fatalf("bad: %+v %+v", n, runs["bad"].Alerts)
 	}
-	card, _ := json.Marshal(got)
-	if !strings.Contains(string(card), "Terra 三维重建失败（任务名称：bad）") || !strings.Contains(string(card), "报错ID：2798") {
-		t.Fatalf("card %s", card)
+	if got["message"] != "Terra 三维重建失败（任务名称：bad）" || got["taskId"] != "2798" || got["event"] != "terra-link.error" {
+		t.Fatalf("event %+v", got)
+	}
+}
+
+func TestStandaloneTerraClient(t *testing.T) {
+	s, err := New(Options{Manager: mustManager(t), DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.link.SetSettings(terralink.Settings{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	s.submitTerra = func(_ context.Context, name, photos string) (*terra.Receipt, error) {
+		r := &terra.Receipt{State: "exists", Mission: terra.Mission{Name: name, MissionID: 8123, MissionDir: photos}}
+		r.Reconstruction3D.Status = "ok"
+		return r, nil
+	}
+	h := httptest.NewServer(s.Handler())
+	defer h.Close()
+	status, receipt := postJSON(t, h.URL+"/api/terra-link/terra", map[string]string{"name": "Survey A", "photos": t.TempDir(), "client": "survey-app"})
+	if status != 200 || receipt["run"] == nil || receipt["missionId"] != float64(8123) {
+		t.Fatalf("receipt: %d %+v", status, receipt)
+	}
+	r, ok := s.link.Find(receipt["run"].(string))
+	if !ok || r.State != "succeeded" || r.Client != "survey-app" || len(r.Nodes) != 4 {
+		t.Fatalf("standalone run: %+v", r)
 	}
 }
 

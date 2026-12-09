@@ -190,11 +190,12 @@ type Manager struct {
 	wg        sync.WaitGroup
 	unlock    func()
 
-	cleanupMu      sync.Mutex
-	cleaningOutput string // guarded by mu, reserved while files are removed
-	pauseResume    bool
-	workDir        string
-	temporary      bool
+	cleanupMu        sync.Mutex
+	artifactSettings ArtifactSettings // guarded by cleanupMu
+	cleaningOutput   string           // guarded by mu, reserved while files are removed
+	pauseResume      bool
+	workDir          string
+	temporary        bool
 }
 
 // New 构建 Manager，并在给出 DataDir 时恢复上次的任务索引。
@@ -226,7 +227,7 @@ func New(cfg Config) (*Manager, error) {
 		records: map[string]*record{},
 		queues:  make(map[string]*toolQueue), defaults: hostDefaults(cfg.MaxParallel), preparing: make(map[string]Spec),
 		subs:    map[string]map[int]chan Notification{},
-		workDir: cfg.DataDir,
+		workDir: cfg.DataDir, artifactSettings: ArtifactSettings{RetentionDays: defaultRetentionDays},
 	}
 	if capable, ok := cfg.Runner.(pauseResumeRunner); ok {
 		m.pauseResume = capable.SupportsPauseResume()
@@ -248,6 +249,10 @@ func New(cfg Config) (*Manager, error) {
 			return nil, err
 		}
 		m.unlock = unlock
+		if err := m.loadArtifactSettings(); err != nil {
+			unlock()
+			return nil, err
+		}
 		if err := m.restore(); err != nil {
 			unlock()
 			return nil, err

@@ -736,16 +736,59 @@ function startPolling(path) {
 
 const cleanupDialog = $('#cleanup-dialog')
 const cleanupButton = $('#cleanup-artifacts')
-cleanupButton.addEventListener('click', () => cleanupDialog.showModal())
+const retention = $('#retention-days')
+const cleanupStatus = $('#cleanup-status')
+const cleanupHeaders = { 'X-Jinggou-Settings': '1' }
+let savedDays = null
+let confirmedDays = null
+let cleanupBusy = false
+function lockCleanup(busy) {
+  cleanupBusy = busy
+  retention.disabled = busy || savedDays === null
+  cleanupButton.disabled = retention.disabled
+}
+async function loadRetention() {
+  if (cleanupBusy) return
+  lockCleanup(true)
+  try {
+    const result = await api('/api/settings/artifacts', { headers: cleanupHeaders })
+    savedDays = result.retentionDays
+    retention.value = String(savedDays)
+  } catch (error) {
+    savedDays = null
+    cleanupStatus.dataset.state = 'error'
+    cleanupStatus.textContent = `读取清理设置失败：${error.message}`
+  } finally { lockCleanup(false) }
+}
+retention.addEventListener('change', async () => {
+  if (cleanupBusy) return
+  lockCleanup(true)
+  try {
+    const result = await api('/api/settings/artifacts', { method: 'PUT', headers: cleanupHeaders, body: JSON.stringify({retentionDays: Number(retention.value)}) })
+    savedDays = result.retentionDays
+    cleanupStatus.dataset.state = 'done'
+    cleanupStatus.textContent = `已设置保留 ${savedDays} 天。`
+  } catch (error) {
+    retention.value = String(savedDays)
+    cleanupStatus.dataset.state = 'error'
+    cleanupStatus.textContent = `保存保留天数失败：${error.message}`
+  } finally { lockCleanup(false) }
+})
+cleanupButton.addEventListener('click', () => {
+  if (savedDays === null || cleanupBusy) return
+  confirmedDays = savedDays
+  $('#cleanup-description').textContent = `将删除任务结束已超过 ${confirmedDays} 天的已登记产物。删除后无法恢复。`
+  cleanupDialog.showModal()
+})
 $('#cleanup-confirm').addEventListener('click', async () => {
   if (!cleanupDialog.open) return
   cleanupDialog.close()
-  const status = $('#cleanup-status')
-  cleanupButton.disabled = true
+  const status = cleanupStatus
+  lockCleanup(true)
   status.dataset.state = 'busy'
   status.textContent = '正在清理任务产物…'
   try {
-    const result = await api('/api/artifacts/cleanup', {method: 'POST', headers: {'X-Jinggou-Settings': '1'}})
+    const result = await api('/api/artifacts/cleanup', {method: 'POST', headers: cleanupHeaders, body: JSON.stringify({retentionDays: confirmedDays})})
     const summary = result.files ? `已清理 ${result.files} 个文件，释放 ${(result.bytes / 1048576).toFixed(1)} MiB` : '本次没有清理文件'
     status.textContent = summary + (result.skipped ? `，跳过 ${result.skipped} 项。` : '。')
     status.dataset.state = 'done'
@@ -753,7 +796,8 @@ $('#cleanup-confirm').addEventListener('click', async () => {
     status.textContent = `清理失败：${error.message}`
     status.dataset.state = 'error'
   } finally {
-    cleanupButton.disabled = false
+    lockCleanup(false)
+    await loadRetention()
   }
 })
 
@@ -774,7 +818,7 @@ function showView(view) {
   $('#view-terra-link').hidden = view !== 'terra-link'
   if (view === 'terra-link') return terraLink.show()
   terraLink.hide()
-  if (view === 'settings') { loadDoctor(); loadCertificateSettings(); return }
+  if (view === 'settings') { loadDoctor(); loadCertificateSettings(); loadRetention(); return }
   $('#tasks-title').textContent = tool?.title || '工作台'
   $('#list-label').textContent = tool ? tool.title + '任务' : '全部任务'
   $('#add').hidden = !tool

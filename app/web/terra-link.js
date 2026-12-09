@@ -1,11 +1,9 @@
-// 智图联动：开关、告警 webhook 与 codev 任务节点拓扑。
-// 开关关闭时 codev 保持原有 GUI 流程；开启时 codev 通过景构后台操作 Terra，并上报各节点状态。
+// 智图联动展示接入程序声明的流程，以及景构从 Terra 观测到的重建状态。
 
 const STATE_TEXT = {
   pending: '等待', running: '进行中', succeeded: '完成', failed: '失败', skipped: '跳过', fallback: '回退继续',
 }
 const RUN_TEXT = { running: '进行中', succeeded: '已完成', failed: '失败' }
-const SOURCE_TEXT = { video: '视频', oss: 'OSS 照片', local: '本地照片' }
 const host = value => { try { return new URL(value).hostname } catch { return value } }
 
 export function setupTerraLink({ api }) {
@@ -30,7 +28,7 @@ export function setupTerraLink({ api }) {
     try {
       const next = { ...data.settings, ...patch }
       data.settings = await api('/api/terra-link/settings', { method: 'PUT', headers: settingsHeaders, body: JSON.stringify(next) })
-      say(patch.enabled === undefined ? 'webhook 已保存' : (data.settings.enabled ? '已开启智图联动：codev 下一个任务起由景构操作 Terra' : '已关闭智图联动：codev 下一个任务起恢复原有 GUI 流程'), 'done')
+      say(patch.enabled === undefined ? 'webhook 已保存' : (data.settings.enabled ? '已开启 Terra 提交接口' : '已关闭 Terra 提交接口'), 'done')
     } catch (error) {
       say(error.message, 'error')
     } finally {
@@ -48,8 +46,8 @@ export function setupTerraLink({ api }) {
     if (!data) return
     $('terra-link-enabled').checked = data.settings.enabled
     $('terra-link-mode').textContent = data.settings.enabled
-      ? '已开启：codev 通过景构在后台创建 Terra 工程、导入照片、提交重建，息屏可用；各节点与报错记录在下方。'
-      : '已关闭：codev 按原有 GUI 流程操作 Terra，景构不接入。'
+      ? '已开启。本机程序可通过 HTTP 接口创建工程、导入照片并提交重建。'
+      : '开启后，本机程序可通过景构向已登录的 DJI Terra 提交重建。'
     if (document.activeElement !== $('terra-link-webhook') && !$('terra-link-webhook').dataset.dirty) {
       $('terra-link-webhook').value = data.settings.webhookUrl || ''
     }
@@ -73,7 +71,7 @@ export function setupTerraLink({ api }) {
     say('正在发送测试告警…')
     try {
       await api('/api/terra-link/webhook-test', { method: 'POST', headers: settingsHeaders, body: JSON.stringify({ webhookUrl: $('terra-link-webhook').value.trim() }) })
-      say('测试告警已发送，请在飞书群中查看', 'done')
+      say('测试事件已送达 webhook 接收端', 'done')
     } catch (error) {
       say('发送失败：' + error.message, 'error')
     } finally {
@@ -104,7 +102,7 @@ export function setupTerraLink({ api }) {
   function topology(run) {
     const wrap = el('div', 'topology')
     const phases = []
-    for (const def of data.nodes) {
+    for (const def of run.topology || data.nodes) {
       let phase = phases.find(p => p.name === def.phase)
       if (!phase) phases.push(phase = { name: def.phase, nodes: [] })
       phase.nodes.push(def)
@@ -136,17 +134,17 @@ export function setupTerraLink({ api }) {
     if (!data) return
     const query = $('terra-link-search').value.trim().toLowerCase()
     const allRuns = data.runs ?? []
-    const runs = allRuns.filter(run => !query || [run.taskId, run.name, run.env].some(v => (v || '').toLowerCase().includes(query))).slice(0, 50)
+    const runs = allRuns.filter(run => !query || [run.taskId, run.name, run.env, run.client].some(v => (v || '').toLowerCase().includes(query))).slice(0, 50)
     $('terra-link-count').textContent = String(allRuns.length)
     list.replaceChildren(...runs.map(run => {
       const card = el('article', 'link-run')
       const head = el('header', 'link-run-head')
       const title = el('div', 'link-run-title')
-      title.append(el('strong', '', run.name || run.taskId), el('span', 'sub', [`任务 ${run.taskId}`, host(run.env), SOURCE_TEXT[run.source] || run.source, run.endedAt ? '' : 'codev 处理中'].filter(Boolean).join(' · ')))
+      title.append(el('strong', '', run.name || run.taskId), el('span', 'sub', [`任务 ${run.taskId}`, run.client, host(run.env), run.sourceLabel || run.source].filter(Boolean).join(' · ')))
       const badge = el('span', `badge ${run.state}`, RUN_TEXT[run.state] || run.state)
       head.append(title, badge, el('span', 'time', '更新于 ' + time(run.updatedAt)))
       card.append(head, topology(run))
-      if (run.endError) card.append(el('p', 'link-end-error', 'codev 异常结束：' + run.endError))
+      if (run.endError) card.append(el('p', 'link-end-error', '执行异常结束：' + run.endError))
       if (run.alerts?.length) {
         const alerts = el('ul', 'link-alerts')
         for (const alert of run.alerts.slice(-3)) {
@@ -158,7 +156,7 @@ export function setupTerraLink({ api }) {
       return card
     }))
     $('terra-link-empty').hidden = runs.length > 0
-    $('terra-link-empty').textContent = query ? '没有匹配的任务' : data.settings.enabled ? '开启后 codev 接到的任务会显示在这里' : '开启智图联动后，codev 接到的任务会显示在这里'
+    $('terra-link-empty').textContent = query ? '没有匹配的任务' : data.settings.enabled ? '接入程序提交任务后会显示在这里' : '开启智图联动后可提交重建任务'
   }
 
   async function refresh() {

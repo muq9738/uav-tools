@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +31,7 @@ func localTerraRequest(r *http.Request) bool {
 	return host == "localhost" || net.ParseIP(host).IsLoopback()
 }
 
-// localClient 允许本机程序（codev，无 Origin）与本机景构页面访问智图联动接口，拒绝其他来源。
+// localClient allows native clients on this machine and the same-origin local interface.
 func localClient(r *http.Request) bool {
 	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil || !net.ParseIP(peer).IsLoopback() {
@@ -39,7 +40,7 @@ func localClient(r *http.Request) bool {
 	return r.Header.Get("Origin") == "" || localTerraRequest(r)
 }
 
-// terraLinkRoutes 注册智图联动接口：页面读取配置、执行记录与节点拓扑；codev 上报节点、报错并通过景构提交 Terra 重建。
+// terraLinkRoutes exposes the Terra connection, execution events and notifications to local clients.
 func (s *Server) terraLinkRoutes(mux *http.ServeMux) {
 	const base = "/api/terra-link"
 	handle := func(pattern string, settings bool, fn func(http.ResponseWriter, *http.Request, *terralink.Store)) {
@@ -95,6 +96,10 @@ func (s *Server) terraLinkRoutes(mux *http.ServeMux) {
 			writeError(w, http.StatusBadRequest, "节点参数无效")
 			return
 		}
+		if terralink.IsTerraNode(ev.Node) {
+			writeError(w, http.StatusBadRequest, "Terra 内置节点由景构根据实际重建状态更新")
+			return
+		}
 		run, err := link.Apply(ev)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -139,6 +144,8 @@ func (s *Server) terraLinkRoutes(mux *http.ServeMux) {
 func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link *terralink.Store) {
 	var req struct {
 		Run    string `json:"run"`
+		TaskID string `json:"taskId"`
+		Client string `json:"client"`
 		Name   string `json:"name"`
 		Photos string `json:"photos"`
 	}
@@ -146,7 +153,7 @@ func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link 
 		writeError(w, http.StatusBadRequest, "任务参数无效")
 		return
 	}
-	// 执行记录不存在时（例如手动调用）不写节点，提交照常进行。
+	req.Run = strings.TrimSpace(req.Run)
 	mark := func(node, state, message string, detail map[string]any) {
 		if req.Run != "" {
 			_, _ = link.Apply(terralink.Event{Run: req.Run, Node: node, State: state, Message: message, Detail: detail})
@@ -176,10 +183,27 @@ func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link 
 	}
 	s.terraMu.Lock() // Terra 前端同一时间只能操作一个任务，排队等待而不是拒绝。
 	defer s.terraMu.Unlock()
-	mark("terraCreate", "running", "", map[string]any{"name": req.Name})
+	standalone := req.Run == ""
+	if standalone {
+		req.Run = rand.Text()
+	}
+	start := terralink.Event{Run: req.Run, Client: req.Client, TaskID: req.TaskID, Node: "terraCreate", State: "running", Detail: map[string]any{"name": req.Name}}
+	if _, exists := link.Find(req.Run); !exists {
+		start.Name, start.Client, start.TaskID = req.Name, req.Client, req.TaskID
+		if strings.TrimSpace(start.TaskID) == "" {
+			start.TaskID = req.Name
+		}
+	}
+	if _, err := link.Apply(start); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if standalone {
+		defer func() { _, _ = link.Apply(terralink.Event{Run: req.Run, End: true}) }()
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), terra.ImportTimeout+5*time.Minute)
 	defer cancel()
-	receipt, err := terra.Submit(ctx, req.Name, req.Photos)
+	receipt, err := s.submitTerra(ctx, req.Name, req.Photos)
 	if err != nil {
 		node := "terraCreate"
 		var te *terra.Error
@@ -205,6 +229,7 @@ func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link 
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	receipt.Run = req.Run
 	created := "已创建"
 	if receipt.State == "exists" {
 		created = "已存在同名工程，未重复创建"
@@ -217,20 +242,33 @@ func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link 
 		mark("terraImport", "succeeded", "", map[string]any{"images": receipt.Images})
 		mark("terraSubmit", "succeeded", "已进入 Terra 建模队列", map[string]any{"queuePosition": receipt.QueuePosition})
 	}
-	switch receipt.Reconstruction3D.Status {
-	case "ok":
+	switch {
+	case receipt.Reconstruction3D.Status == "ok":
 		mark("reconstruct", "succeeded", "Terra 中该工程已重建完成", nil)
-	case "running":
-		if req.Run != "" {
-			mark("reconstruct", "running", "等待 Terra 三维重建", map[string]any{"name": receipt.Name})
-			go s.watchReconstruction(req.Run, receipt.Name)
-		}
+	case receipt.Reconstruction3D.Status == "running" || receipt.State == "queued":
+		mark("reconstruct", "running", "等待 Terra 三维重建", map[string]any{"name": receipt.Name})
+		s.startWatching(req.Run, receipt.Name)
+	case receipt.Reconstruction3D.Status == "fail" || receipt.Reconstruction3D.Status == "stopped":
+		mark("reconstruct", "failed", "已有工程的重建状态为 "+receipt.Reconstruction3D.Status, nil)
+	default:
+		mark("reconstruct", "skipped", "已有工程未进入重建队列", nil)
 	}
 	writeJSON(w, http.StatusOK, receipt)
 }
 
-// watchReconstruction 跟踪 Terra 三维重建并写入 reconstruct 节点，codev 不必轮询 Terra。
-// 重建失败、停止或工程消失时节点记为失败，并按告警卡片推送 webhook。
+// Repeated submissions for the same execution share its progress and failure notification.
+func (s *Server) startWatching(run, name string) {
+	if _, loaded := s.watching.LoadOrStore(run, name); loaded {
+		return
+	}
+	go func() {
+		defer s.watching.Delete(run)
+		s.watchReconstruction(run, name)
+	}()
+}
+
+// watchReconstruction 跟踪 Terra 三维重建并写入 reconstruct 节点。
+// 重建失败、停止或工程消失时记录错误并通知 webhook。
 func (s *Server) watchReconstruction(run, name string) {
 	mark := func(state, message string) {
 		_, _ = s.link.Apply(terralink.Event{Run: run, Node: "reconstruct", State: state, Message: message})

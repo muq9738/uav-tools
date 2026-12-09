@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.6.29
+
+- Open the local DJI Terra 5.0.2 interface to third-party clients. Track standalone submissions and display each client’s declared workflow alongside the four Terra stages.
+- Deliver errors and test events as JSON webhooks and keep existing Feishu and Lark robot URLs working.
+- Choose 1, 7 or 30 days of artifact retention. Scheduled and confirmed manual cleanup both use the saved period for frames, prepared photos, reports and conversion outputs.
+- Recover the Terra home page after an informational error, restore relative frame heights for reconstruction and repair variable-length DJI XMP and MPO metadata.
+
 ## 0.6.28
 
 - Rework Terra Link around a minimal codev hook: codev reports nodes through decorators on its existing step functions and an end event, so its modeling script only gains a few lines.

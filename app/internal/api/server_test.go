@@ -78,6 +78,31 @@ func TestArtifactCleanupRequiresLocalSettingsRequest(t *testing.T) {
 	if status != http.StatusOK || result["files"] != float64(0) {
 		t.Fatalf("空任务列表清理结果 %d %v", status, result)
 	}
+	settingsURL := server.URL + "/api/settings/artifacts"
+	if status, v := getJSON(t, settingsURL, "X-Jinggou-Settings", "1"); status != 200 || v["retentionDays"] != float64(7) {
+		t.Fatalf("default: %d %+v", status, v)
+	}
+	for _, tc := range []struct {
+		body string
+		want int
+	}{{`{"retentionDays":0}`, 400}, {`{"retentionDays":14}`, 400}, {`{"retentionDays":30}`, 200}} {
+		r, _ := http.NewRequest(http.MethodPut, settingsURL, strings.NewReader(tc.body))
+		r.Header.Set("X-Jinggou-Settings", "1")
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s got %d", tc.body, resp.StatusCode)
+		}
+	}
+	if status, _ := postJSON(t, url, map[string]int{"retentionDays": 7}, "X-Jinggou-Settings", "1"); status != 409 {
+		t.Fatalf("stale confirmation: %d", status)
+	}
+	if status, _ := postJSON(t, url, map[string]int{"retentionDays": 30}, "X-Jinggou-Settings", "1"); status != 200 {
+		t.Fatalf("matching confirmation: %d", status)
+	}
 }
 
 func getJSON(t *testing.T, url string, headers ...string) (int, map[string]any) {

@@ -469,8 +469,7 @@ select:disabled, input:disabled { background-color: #f1f3f2; color: #99a29d; }
 .setting-line + .setting-line { border-top: 1px solid #edf0ee; }
 .setting-line h3, .setting-line label { margin: 0; font-size: 14px; font-weight: 600; }
 .setting-line p { margin: 3px 0 0; color: #606f69; font-size: 12px; overflow-wrap: anywhere; }
-.retention { flex: none; display: flex; align-items: baseline; gap: 5px; color: #55665f; }
-.retention strong { color: var(--ink); font-size: 22px; font-weight: 600; line-height: 1; }
+#retention-days { flex: none; width: auto; min-width: 6em; }
 button.cleanup-action { flex: none; color: #9e4039; border-color: #e4c7c3; }
 button.cleanup-action:hover:not(:disabled) { background: #fff4f2; border-color: #ca8e87; }
 #cleanup-dialog h2 { margin: 0 0 8px; font-size: 19px; }

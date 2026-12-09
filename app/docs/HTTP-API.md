@@ -28,37 +28,57 @@
 
 | 方法 | 路径 | 请求或结果 |
 | --- | --- | --- |
-| POST | `/api/artifacts/cleanup` | 手动清理所有成功任务登记的产物，返回 `files`、`bytes` 和 `skipped` |
+| GET / PUT | `/api/settings/artifacts` | 读取或保存 `{"retentionDays":7}`，支持 1、7、30 天，默认 7 天。 |
+| POST | `/api/artifacts/cleanup` | 手动清理超过已选保留期限的产物。可提交 `{"retentionDays":7}` 锁定确认框展示的期限，设置已变化时返回 409。返回 `files`、`bytes` 和 `skipped`。 |
 | GET | `/api/settings/tls` | 查询开关与实际监听地址 |
 | PUT | `/api/settings/tls` | `{"enabled":false}` 或 `{"enabled":true}`，成功后立即生效并持久化 |
 | POST | `/api/settings/tls/test` | `{"url":"https://localhost:42225"}`，验证 TLS 握手、证书链和主机名，成功返回 `{"ok":true}` |
 
-景构在启动时检查一次，此后每 24 小时按任务完成时间清理超过 7 天的产物。手动清理包含最近 7 天。格式转换和照片补参登记独立输出目录中的文件，视频抽帧只登记本次新建的照片。清理保留任务记录、日志、升级前没有清单的产物，以及大小或修改时间发生变化的文件。正在被任务使用的目录会推迟到下次检查。
+自动清理在启动时及此后每 24 小时检查一次。手动清理需要二次确认，两者均按任务结束时间和已保存的保留天数处理。清单覆盖格式转换的整套输出、补参照片与 POS/报告、抽帧本次新建的照片，含通过智图联动调用这些工具生成的文件。正在使用的目录会推迟清理。原始输入、修改过的文件、没有清单的旧产物及历史记录会保留。Terra 管理其原生模型、缓存及工程索引。
 
 没有保存过开关时沿用当前启动模式的默认值。关闭兼容端口的 HTTPS 后，原端口继续接受 HTTP 请求，已启动的任务继续执行。显式启动的仅 TLS 主监听器由 `--tls` 或 `--tls-cert` / `--tls-key` 控制。
 
 默认数据目录为系统配置目录下的 `uav-tools`。首次升级会迁移旧目录中的任务、日志及检查点。服务证书自动生成并复用；本机建模工作进程自动使用当前服务证书验证 HTTPS，远端服务仍需提供受信任且主机名匹配的证书。
 
-## 智图联动（codev 与 DJI Terra）
+## 智图联动与 DJI Terra 5.0.2
 
-左侧栏「工具 → 智图联动」提供开关、报错 webhook 和每个 codev 任务的节点拓扑。开关关闭时，codev 按原 GUI 流程操作 Terra，景构不接入。开关开启后，codev 每认领一个任务就读取一次开关；该任务通过景构在后台提交 Terra，并上报各节点状态、结束事件和报错。节点顺序、codev 行为和完成依据见 [Codev 8.1 节点对照](CODEV-8.1-WORKFLOW.md)。
+景构在已登录的 Windows 会话中连接 DJI Terra 5.0.2。本机第三方程序可以用任意 HTTP 客户端建工程、导入照片、提交重建和查询状态。景构串行操作 Terra 窗口。任务认领、素材来源、上传和业务回写由接入程序决定。
 
-以下接口只接受本机回环连接。浏览器请求必须带同源 Origin；codev 等本机程序不带 Origin。启用 `--token` 后同样需要令牌。修改设置的接口另外要求 `X-Jinggou-Settings: 1`。数据保存在 `<data-dir>/terra-link/`，执行记录最多保留最近 300 条。
+接口前缀为 `/api/terra-link`。服务只接受回环连接。原生客户端可省略 Origin，浏览器使用同源 Origin。启用 `--token` 时按本文开头的方式鉴权。设置写入和 webhook 测试另需 `X-Jinggou-Settings: 1`。
 
-| 方法 | 路径 | 请求或结果 |
+| 方法 | 路径（相对于前缀） | 用途 |
 | --- | --- | --- |
-| GET | `/api/terra-link` | `settings`、`nodes`（节点定义）和 `runs`（最近执行，最新在前） |
-| GET | `/api/terra-link/settings` | `{"enabled":true,"webhookUrl":"…"}`，codev 认领后读取 |
-| PUT | `/api/terra-link/settings` | 需设置头；保存开关与 webhook，留空 webhook 表示不推送 |
-| POST | `/api/terra-link/webhook-test` | 需设置头；`{"webhookUrl":"…"}`（可省略，默认使用已保存地址）发送测试卡片 |
-| POST | `/api/terra-link/events` | 节点：`{"run":"<claimId>","taskId":"2798","env":"<url_head>","name":"17_2798","source":"oss","node":"photoParams","state":"fallback","message":"…","detail":{}}`；结束：`{"run":"<claimId>","end":true,"message":"<异常原因，正常结束为空>"}` |
-| POST | `/api/terra-link/alerts` | `{"run","env","taskId","message"}`；配置了 webhook 时推送，返回 `webhook` 为 `sent`、`failed` 或 `off` |
-| POST | `/api/terra-link/terra` | `{"run","name","photos"}`；联动关闭时返回 409。后台建 Terra 可见光工程、导入照片并开始重建，返回回执（`state` 为 `queued` 或 `exists`、`missionId`、`uuid`、`missionDir`、`images`、`queuePosition`、`reconstruction3d`），同时写入 `terraCreate`、`terraImport`、`terraSubmit` 三个节点；重建进行中时景构每 30 秒查询一次，写入 `reconstruct` 节点，失败时推送告警 |
-| GET | `/api/terra-link/terra?name=…` | 按名称查询 Terra 工程，返回 `reconstruction3d.status`（`running`、`ok`、`fail`、`stopped` 等）、进度及 `osgbMetadata` |
+| GET | 根路径 | 返回设置、四个内置 Terra 节点以及最近 300 条执行记录。每条记录包含自己的有序拓扑。 |
+| GET / PUT | `/settings` | 读取或保存 `{"enabled":true,"webhookUrl":"…"}`。关闭开关后提交返回 409。 |
+| POST | `/terra` | 必填 `name` 和 Windows 本机照片目录绝对路径 `photos`。可选 `client`、`taskId`、`run`。省略 run 时景构分配执行 ID 并跟踪独立任务。 |
+| GET | `/terra?name=…` | 查询同名工程、重建状态、进度、OSGB 元数据是否存在及页面弹窗。 |
+| POST | `/events` | 上报业务节点，或用 `{"run":"…","end":true}` 结束调用方流程。结束事件附带非空 message 表示异常结束。 |
+| POST | `/alerts` | 上报 `{"run":"…","env":"…","taskId":"…","message":"…"}`，记录错误和 webhook 的 sent、failed 或 off 结果。 |
+| POST | `/webhook-test` | 向保存的地址发送测试事件，也可以在请求中指定 webhookUrl。 |
 
-节点状态包括 `pending`、`running`、`succeeded`、`failed`、`skipped` 和 `fallback`（例如补参失败后继续使用原图）。codev 发送结束事件前，执行状态为进行中。结束后，若有节点失败或异常结束，执行记为失败；否则记为完成。webhook 卡片沿用 codev `card_err_msg.py` 的格式（`msg_type: interactive`，卡片 JSON 2.0，标题“大疆智图告警通知”）。群机器人无法上传图片，所以卡片不带截图；目前也不支持开启签名校验的机器人。Terra 后台提交要求 Terra 已在当前登录的 Windows 会话中运行，同一时间只操作一个任务，其余请求排队等待。
+**独立提交示例**
 
-Terra 在创建工程、导入或提交阶段报错时，景构记录失败阶段、原始提示和已创建的工程身份，再尝试返回首页。对于只有一个“确定”按钮的标准纯文本提示，景构调用 Terra 的按钮并检查弹窗已消失、首页的新建入口已就绪。下次提交也会检查旧版本遗留的提示。弹窗需要选择、填写内容或执行自定义操作时，错误信息会提示人工处理。查询工程状态时可以查看当前弹窗。
+```json
+{"client":"survey-app","name":"survey-042","photos":"D:\\survey\\photos"}
+```
+
+回执包含 run、missionId、uuid、missionDir、queuePosition 和 reconstruction3d。state 为 queued 表示新工程已入队，为 exists 表示同名工程已存在。调用方可按名称查询后决定是否沿用。景构每 30 秒更新重建节点并在重建失败时通知 webhook。
+
+**带业务节点的执行**
+
+首次向 `/events` 上报时，提供唯一的 run、taskId 和可选的 client、name、env、source、sourceLabel、topology。同一执行的拓扑可原样重报。每个业务节点声明 key、label、phase，可用 only 限定适用的 source。key 以英文字母开头，可包含字母、数字、下划线、点或连字符，最长 64 个字符。以下示例在准备素材与归档之间插入 Terra 的四个固定阶段。
+
+```json
+{"run":"survey-042-attempt-1","taskId":"042","client":"survey-app","node":"prepareInput","state":"succeeded","topology":[{"key":"prepareInput","label":"准备素材","phase":"输入"},{"key":"terraCreate"},{"key":"archive","label":"归档","phase":"交付"}]}
+```
+
+随后在提交重建时带上同一 run。terraCreate、terraImport、terraSubmit、reconstruct 的顺序、标签和状态由景构维护。省略 Terra 引用时，景构会把四个阶段列在拓扑末尾。业务节点可上报 pending、running、succeeded、failed、skipped 或 fallback。无声明的旧记录仍按实际上报的节点显示。接入程序结束且所有在途节点处理完后，景构将执行记为完成，失败节点或异常结束会使执行记为失败。
+
+**Webhook**
+
+接收端使用 HTTP POST 接收 JSON，返回 2xx 表示接收成功。错误事件包含 event（terra-link.error）、at、message，以及有值时的 run、taskId、env。测试使用 terra-link.test。已有飞书或 Lark 自定义机器人地址使用相应的卡片协议和回执，其他地址直接接收通用 JSON。地址留空时仍记录错误。
+
+Terra 提交过程中出错时，景构保留失败阶段、原始提示和工程身份。对于标准单按钮文本提示，景构通过 Terra 确认并检查首页是否就绪。需要选择、输入或执行自定义操作的提示会留给操作员处理。
 
 ## 任务创建
 

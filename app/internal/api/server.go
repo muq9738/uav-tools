@@ -65,11 +65,13 @@ type runnerFeatures interface {
 
 // Server 提供 HTTP 接口与静态页面。
 type Server struct {
-	options Options
-	started time.Time
-	terraMu sync.Mutex
-	link    *terralink.Store
+	options  Options
+	started  time.Time
+	terraMu  sync.Mutex
+	watching sync.Map // executions with an active Terra poller
+	link     *terralink.Store
 	// lookup 与 watchInterval 用于跟踪 Terra 三维重建，测试中可替换。
+	submitTerra   func(context.Context, string, string) (*terra.Receipt, error)
 	lookup        func(context.Context, string) (*terra.Status, error)
 	watchInterval time.Duration
 }
@@ -82,7 +84,7 @@ func New(options Options) (*Server, error) {
 	if options.Version == "" {
 		options.Version = "0.1.0"
 	}
-	s := &Server{options: options, started: time.Now(), lookup: terra.Lookup, watchInterval: 30 * time.Second}
+	s := &Server{options: options, started: time.Now(), submitTerra: terra.Submit, lookup: terra.Lookup, watchInterval: 30 * time.Second}
 	if options.DataDir != "" {
 		link, err := terralink.Open(filepath.Join(options.DataDir, "terra-link"))
 		if err != nil {
@@ -90,7 +92,7 @@ func New(options Options) (*Server, error) {
 		}
 		s.link = link
 		for run, name := range link.Watching() {
-			go s.watchReconstruction(run, name)
+			s.startWatching(run, name)
 		}
 	}
 	return s, nil
@@ -104,12 +106,50 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/config", s.handleConfig)
+	mux.HandleFunc("GET /api/settings/artifacts", func(w http.ResponseWriter, r *http.Request) {
+		if !LocalSettingsRequest(r) {
+			writeError(w, http.StatusForbidden, "请从本机设置页面读取清理设置")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, s.options.Manager.ArtifactSettings())
+	})
+	mux.HandleFunc("PUT /api/settings/artifacts", func(w http.ResponseWriter, r *http.Request) {
+		if !LocalSettingsRequest(r) {
+			writeError(w, http.StatusForbidden, "请从本机设置页面修改清理设置")
+			return
+		}
+		var v jobs.ArtifactSettings
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&v); err != nil || !v.Valid() {
+			writeError(w, http.StatusBadRequest, "保留天数可选 1、7 或 30 天")
+			return
+		}
+		if err := s.options.Manager.SetArtifactSettings(v); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, v)
+	})
 	mux.HandleFunc("POST /api/artifacts/cleanup", func(w http.ResponseWriter, r *http.Request) {
 		if !LocalSettingsRequest(r) {
 			writeError(w, http.StatusForbidden, "请从本机设置页面清理产物")
 			return
 		}
-		result, err := s.options.Manager.CleanupArtifacts(false)
+		var v *jobs.ArtifactSettings
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&v)
+		if err != nil && !errors.Is(err, io.EOF) || v != nil && !v.Valid() {
+			writeError(w, http.StatusBadRequest, "清理范围无效")
+			return
+		}
+		days := 0 // Requests from older local clients use the saved policy.
+		if v != nil {
+			days = v.RetentionDays
+		}
+		result, err := s.options.Manager.CleanupArtifacts(days)
+		if errors.Is(err, jobs.ErrRetentionChanged) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("已清理 %d 个文件，清理时发生错误：%v", result.Files, err))
 			return
