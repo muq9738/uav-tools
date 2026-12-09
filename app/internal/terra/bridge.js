@@ -186,13 +186,48 @@ function terraRuntime(P) {
     return { missionId: m.missionId, uuid: m.uuid, name: m.name, missionDir: dirs.getCurrentMissionLocalDir(m),
       queuePosition: qi, reconstruction3d: { status: statusName(j.lastStatus), code: j.lastStatus, progress: j.progress } };
   };
+  // Terra's default text notice has a promise-backed OK button. A form, a choice or a
+  // custom callback can change the project, even when its button is also labelled OK.
+  const noticeButton = (p) => {
+    if (p.type || p.header?.text !== 'gs.prompt' || p.callback || typeof p.resolve !== 'function' || p.link || p.footer?.length !== 1) return null;
+    const body = p.body;
+    if (typeof body !== 'string' && !(typeof body?.content === 'string' && !body.checkbox && !body.list)) return null;
+    const button = p.footer[0];
+    return button && ['gs.sure', 'gs.ok'].includes(button.text) && [1, 2].includes(button.value) &&
+      button.left_time == null && !button.hasClick ? button : null;
+  };
   const goHome = async () => {
-    if (atHome()) return true;
-    if (pops().length) return false;
-    const back = byMethod('goBack', (c) => c.parent && c.parent.type.name === 'MainLayout');
-    if (!back) return false;
-    await back.proxy.goBack();
-    return !!(await waitFor(() => (pops().length ? 'pop' : atHome()), 20000)) && atHome();
+    const deadline = Date.now() + 20000;
+    const acknowledged = new Set();
+    let backRequested = false;
+    try {
+      while (Date.now() < deadline) {
+        const { popConfigList, popWindowConfig } = store.state.prompt;
+        const top = popConfigList[0]; // Terra mounts only the first item in this stack.
+        if (popWindowConfig && popWindowConfig !== top) return false;
+        if (top) {
+          if (!acknowledged.has(top)) {
+            const button = noticeButton(top);
+            if (!button) return false;
+            const tips = byMethod('onItemSwitch', (c) => c.props.config === top);
+            if (tips) {
+              acknowledged.add(top);
+              tips.proxy.onItemSwitch(button.value);
+            }
+          }
+        } else if (atHome()) {
+          return true;
+        } else if (!backRequested) {
+          const back = byMethod('goBack', (c) => c.parent && c.parent.type.name === 'MainLayout');
+          if (back) {
+            backRequested = true;
+            await back.proxy.goBack();
+          }
+        }
+        await sleep(100);
+      }
+    } catch (_) { /* A failed navigation must preserve the original submission outcome. */ }
+    return false;
   };
   return { store, dialogs, codes, sleep, byMethod, waitFor, pops, popText, curType, atHome, findMission, describe, goHome };
 }
@@ -206,62 +241,74 @@ async function rendererStatus(P) {
 async function rendererSubmit(P) {
   const T = terraRuntime(P);
   const { store } = T;
-  const fail = (stage, error, extra) => Object.assign({ ok: false, stage, error, popups: T.popText() }, extra || {});
-  // 0. preconditions
+  // 0. preconditions, including a notice left by an earlier submission or application version
   const existing = T.findMission(P.name);
   if (existing.length) return Object.assign({ ok: true, state: 'exists' }, T.describe(existing[0]));
-  if (!T.atHome() && !(await T.goHome())) return fail('prepare', 'Terra 不在首页，且无法自动返回首页');
-  if (T.pops().length) return fail('prepare', 'Terra 有未处理的弹窗');
-  // 1. create a visible-light mission (missionType 8) and confirm its name
-  T.byMethod('chooseMissionType').proxy.chooseMissionType(8);
-  const namePop = await T.waitFor(() => store.state.prompt.popConfigList.find((x) => x.header && x.header.text === 'gs.mission_name'), 15000);
-  if (!namePop) return fail('create', '未出现任务命名步骤');
-  namePop.body.list[0].onchange(P.name);
-  const draft = store.state.reconstruction.reconstruction;
-  if (!draft || draft.name !== P.name) {
-    namePop.callback(1); store.commit('prompt/HIDE_POP_WINDOW');
-    return fail('create', 'Terra 不接受该任务名称');
+  if (!(await T.goHome())) {
+    return { ok: false, stage: 'prepare', popups: T.popText(), error: T.pops().length ?
+      'Terra 有待人工处理的弹窗，请处理后返回首页' : 'Terra 不在首页，且无法自动返回首页' };
   }
-  namePop.callback(2);
-  store.commit('prompt/HIDE_POP_WINDOW');
-  const saved = await T.waitFor(() => { const mm = store.state.mapping.mappingMission; return mm && mm.missionId && mm.name === P.name ? mm : null; }, 30000);
-  if (!saved) return fail('create', 'Terra 未保存新任务');
-  const mid = saved.missionId;
+  let stage = 'create';
+  let saved;
+  let detail = {};
   const ident = () => T.describe(T.findMission(P.name)[0] || saved);
-  // 2. import the photo directory through Terra's own import path; only the folder dialog is replaced
-  const importer = await T.waitFor(() => T.byMethod('getImportImages'), 15000);
-  if (!importer) return fail('import', '未进入影像导入页面', ident());
-  const original = T.dialogs.getPathExtra;
-  let asked = false;
-  T.dialogs.getPathExtra = () => { asked = true; T.dialogs.getPathExtra = original; return Promise.resolve([P.photos]); };
-  try { importer.proxy.openFileBrowser(2); } finally { await T.sleep(1000); T.dialogs.getPathExtra = original; }
-  if (!asked) return fail('import', 'Terra 未请求照片目录', ident());
-  const m = store.state.mapping;
-  const pageImages = () => { const c = T.byMethod('getImportImages'); return c && Array.isArray(c.proxy.curImageInfoList) ? c.proxy.curImageInfoList.length : 0; };
-  const imported = await T.waitFor(() => {
-    if (T.pops().length) return 'popup';
-    const total = m.imageImportProgressMap[mid] && m.imageImportProgressMap[mid].totalCount;
-    const busy = m.missionReadingExifMap[mid] || m.missionGettingImagePathList[mid];
-    return !busy && total > 0 && pageImages() >= total ? 'done' : null;
-  }, P.importTimeoutMs, 1000);
-  const total = (m.imageImportProgressMap[mid] || {}).totalCount || 0;
-  if (imported !== 'done') return fail('import', imported === 'popup' ? 'Terra 导入照片时弹出提示' : '照片导入超时', Object.assign(ident(), { found: total, imported: pageImages() }));
-  const images = pageImages();
-  // 3. start reconstruction with the mission's template settings and wait for Terra's local queue
-  const footer = T.byMethod('onClickStartMapping');
-  if (!footer) return fail('start', '未找到开始重建入口', ident());
-  await footer.proxy.onClickStartMapping();
-  const queued = await T.waitFor(() => {
-    if (T.pops().length) return 'popup';
-    return m.localMappingMissions.some((x) => x.mission && x.mission.missionId === mid) ? 'queued' : null;
-  }, 60000, 500);
-  if (queued !== 'queued') return fail('start', queued === 'popup' ? 'Terra 开始重建时弹出提示' : 'Terra 未将任务加入建模队列', Object.assign(ident(), { images }));
-  // 4. leave the editor so the next task starts from the home page; reconstruction keeps running
-  const home = await T.goHome();
-  return Object.assign({ ok: true, state: 'queued', images, home }, ident());
+  try {
+    // 1. create a visible-light mission (missionType 8) and confirm its name
+    T.byMethod('chooseMissionType').proxy.chooseMissionType(8);
+    const namePop = await T.waitFor(() => store.state.prompt.popConfigList[0], 15000);
+    if (namePop?.header?.text !== 'gs.mission_name') throw new Error('未出现任务命名步骤');
+    namePop.body.list[0].onchange(P.name);
+    const draft = store.state.reconstruction.reconstruction;
+    const acceptedName = draft?.name === P.name;
+    namePop.callback(acceptedName ? 2 : 1);
+    if (namePop.id || store.state.prompt.popConfigList[0] === namePop) store.commit('prompt/HIDE_POP_WINDOW', namePop.id);
+    if (!acceptedName) throw new Error('Terra 不接受该任务名称');
+    saved = await T.waitFor(() => { const mm = store.state.mapping.mappingMission; return mm && mm.missionId && mm.name === P.name ? mm : null; }, 30000);
+    if (!saved) throw new Error('Terra 未保存新任务');
+    const mid = saved.missionId;
+    // 2. import the photo directory through Terra's own import path
+    stage = 'import';
+    const importer = await T.waitFor(() => T.byMethod('getImportImages'), 15000);
+    if (!importer) throw new Error('未进入影像导入页面');
+    const original = T.dialogs.getPathExtra;
+    let asked = false;
+    T.dialogs.getPathExtra = () => { asked = true; T.dialogs.getPathExtra = original; return Promise.resolve([P.photos]); };
+    try { importer.proxy.openFileBrowser(2); } finally { await T.sleep(1000); T.dialogs.getPathExtra = original; }
+    if (!asked) throw new Error('Terra 未请求照片目录');
+    const m = store.state.mapping;
+    const pageImages = () => { const c = T.byMethod('getImportImages'); return c && Array.isArray(c.proxy.curImageInfoList) ? c.proxy.curImageInfoList.length : 0; };
+    const imported = await T.waitFor(() => {
+      if (T.pops().length) return 'popup';
+      const total = m.imageImportProgressMap[mid] && m.imageImportProgressMap[mid].totalCount;
+      const busy = m.missionReadingExifMap[mid] || m.missionGettingImagePathList[mid];
+      return !busy && total > 0 && pageImages() >= total ? 'done' : null;
+    }, P.importTimeoutMs, 1000);
+    if (imported !== 'done') {
+      detail = { found: m.imageImportProgressMap[mid]?.totalCount || 0, imported: pageImages() };
+      throw new Error(imported === 'popup' ? 'Terra 导入照片时弹出提示' : '照片导入超时');
+    }
+    // 3. confirm acceptance against Terra's local queue, even if a notification also appeared
+    stage = 'start';
+    detail = { images: pageImages() };
+    const footer = T.byMethod('onClickStartMapping');
+    if (!footer) throw new Error('未找到开始重建入口');
+    await footer.proxy.onClickStartMapping();
+    const queued = await T.waitFor(() => {
+      if (m.localMappingMissions.some((x) => x.mission && x.mission.missionId === mid)) return 'queued';
+      return T.pops().length ? 'popup' : null;
+    }, 60000, 500);
+    if (queued !== 'queued') throw new Error(queued === 'popup' ? 'Terra 开始重建时弹出提示' : 'Terra 未将任务加入建模队列');
+    const home = await T.goHome();
+    return { ok: true, state: 'queued', ...detail, home, ...ident() };
+  } catch (err) {
+    const failure = { ok: false, stage, error: String(err?.message || err), popups: T.popText(), ...detail };
+    if (saved) Object.assign(failure, ident());
+    failure.home = await T.goHome();
+    return failure;
+  }
 }
 
-(async () => {
+async function main() {
   const args = parseArgs(process.argv.slice(2));
   const write = (obj) => { const s = JSON.stringify(obj); if (args.out) fs.writeFileSync(args.out, s, 'utf8'); else process.stdout.write(s + '\n'); };
   try {
@@ -286,4 +333,7 @@ async function rendererSubmit(P) {
     write({ ok: false, stage: 'bridge', error: String((e && e.message) || e) });
   }
   process.exit(0);
-})();
+}
+
+if (require.main === module) main();
+module.exports = { rendererSubmit, rendererStatus };

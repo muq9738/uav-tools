@@ -58,6 +58,8 @@
 
 节点状态包括 `pending`、`running`、`succeeded`、`failed`、`skipped` 和 `fallback`（例如补参失败后继续使用原图）。codev 发送结束事件前，执行状态为进行中。结束后，若有节点失败或异常结束，执行记为失败；否则记为完成。webhook 卡片沿用 codev `card_err_msg.py` 的格式（`msg_type: interactive`，卡片 JSON 2.0，标题“大疆智图告警通知”）。群机器人无法上传图片，所以卡片不带截图；目前也不支持开启签名校验的机器人。Terra 后台提交要求 Terra 已在当前登录的 Windows 会话中运行，同一时间只操作一个任务，其余请求排队等待。
 
+Terra 在创建工程、导入或提交阶段报错时，景构记录失败阶段、原始提示和已创建的工程身份，再尝试返回首页。对于只有一个“确定”按钮的标准纯文本提示，景构调用 Terra 的按钮并检查弹窗已消失、首页的新建入口已就绪。下次提交也会检查旧版本遗留的提示。弹窗需要选择、填写内容或执行自定义操作时，错误信息会提示人工处理。查询工程状态时可以查看当前弹窗。
+
 ## 任务创建
 
 创建示例：
@@ -128,7 +130,7 @@ SSE 含 state/progress/log 等通知及任务快照，连接在 paused 时保持
 
 选帧阶段 `progress.stage=select`，`done` 是目前选中的帧数，导出阶段 `stage=export`，`total` 是待导出的照片数。暂停时保存跟踪状态与已选帧，继续后从已保存的选帧位置恢复。导出阶段暂停后会重新编码本次选定的帧。成功后的 `report` 包含 `photos`（输出目录）、`count`、`width`、`height`、`positioned`、`tracked` 和 `relative`。其中后三项分别统计带定位、按目标选区评分和仅有相对高度的照片数量。
 
-JPEG 的经纬度来自对应时刻的定位字幕。字幕中的绝对高度写入 EXIF `GPSAltitude` 和 XMP `AbsoluteAltitude`；相对起飞高度写入 XMP `RelativeAltitude`。只有相对高度时，补参生成的 POS 表会保留经纬度，`Z/Altitude` 留空。
+JPEG 的经纬度来自对应时刻的定位字幕。EXIF `GPSAltitude` 和补参 POS 表的 `Z/Altitude` 优先使用字幕中的绝对高度。只有 `H` 或 `rel_alt` 时，这两个字段使用相对起飞点的高度，以便 Terra 读取完整的照片位置。此时模型的高程以起飞点为零点，任务详情会统计使用该基准的照片数。DJI XMP 分别用 `AbsoluteAltitude` 和 `RelativeAltitude` 记录字幕实际提供的高度。字幕缺少两种高度时，高程留空。
 
 ## Photo metadata preparation
 

@@ -16,6 +16,16 @@ packet = f'''<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.
 header = b'http://ns.adobe.com/xap/1.0/\0'
 segment = header + packet
 original = base[:2] + b'\xff\xe1' + struct.pack('>H', len(segment) + 2) + segment + base[2:]
+
+
+def mpf_segment(primary_size, secondary_offset, order='<'):
+    endian = b'II' if order == '<' else b'MM'
+    directory = endian + struct.pack(order+'HIH', 42, 8, 1) + struct.pack(order+'HHIII', 0xb002, 7, 32, 26, 0)
+    entries = struct.pack(order+'IIIHHIIIHH', 0, primary_size, 0, 0, 0, 0, len(base), secondary_offset, 0, 0)
+    payload = b'MPF\0' + directory + entries
+    return b'\xff\xe2' + struct.pack('>H', len(payload) + 2) + payload
+
+
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     source, stage = tmp / '原片', tmp / 'prepared'
@@ -74,6 +84,36 @@ with tempfile.TemporaryDirectory() as tmp:
     reason = failed.stderr.decode('utf-8')
     assert failed.returncode and '第 1/1 张「split.jpg」解析照片元数据失败：JPEG 段头无效' in reason
 
+    # DJI_0045 and its batch contain edited, split XMP and a stale primary-image size.
+    cases = [(1, True, '<', 0), (2, True, '>', 0), (-1, True, '<', 0), (2, False, '<', 0), (1, True, '<', 1)]
+    for delta, stale, order, offset_error in cases:
+        span = 8192 + delta
+        rest = packet[120:].ljust(span - len(trailer)) + trailer
+        mp_at = len(prefix) + span
+        first_size = mp_at + len(mpf_segment(0, 0)) + len(base) - 2
+        secondary_offset = first_size - (mp_at + 8)
+        mpf = mpf_segment(first_size - delta if stale else first_size, secondary_offset + offset_error, order)
+        scans = base[2:] + base
+        source_bytes = prefix + rest + mpf + scans
+        split.write_bytes(source_bytes)
+        out = tmp / f'variable-slot-{delta}-{stale}-{offset_error}'
+        out.mkdir()
+        result = subprocess.run([str(binary), '--photo-params', str(folder), str(out), str(out), '--force-gimbal'], capture_output=True)
+        if offset_error:
+            # A secondary offset into the middle of a JPEG cannot establish the primary boundary.
+            assert result.returncode and 'MPO 主图结束位置与附图索引不符' in result.stderr.decode('utf-8')
+            continue
+        result.check_returncode()
+        output = (out / 'photos/split.jpg').read_bytes()
+        assert split.read_bytes() == source_bytes and output[:len(prefix)] == prefix
+        restored = output[len(prefix):mp_at]
+        assert restored.startswith(b'\xff\xe1' + struct.pack('>H', span - 2) + header)
+        attrs = next(ET.fromstring(restored[4 + len(header):]).iter('{http://www.w3.org/1999/02/22-rdf-syntax-ns#}Description')).attrib
+        assert float(attrs[f'{{{uri}}}GimbalYawDegree']) == -12.5
+        expected_mpf = mpf_segment(first_size, secondary_offset, order)
+        assert output[mp_at:] == expected_mpf + scans
+        assert output[first_size:] == base
+
     # Exercise both orders of MPF and XMP. The second JPEG must remain addressable.
     for mpf_first in (True, False):
         folder = tmp / f'mpo-{mpf_first}'
@@ -81,12 +121,10 @@ with tempfile.TemporaryDirectory() as tmp:
         folder.mkdir()
         dest.mkdir()
         xmp = original[2:len(original) - len(base) + 2]
-        directory = b'II' + struct.pack('<HIH', 42, 8, 1) + struct.pack('<HHIII', 0xb002, 7, 32, 26, 0)
-        mp_length = 8 + len(directory) + 32
+        mp_length = len(mpf_segment(0, 0))
         first_length = len(base) + len(xmp) + mp_length
         mp_header = 10 if mpf_first else 10 + len(xmp)
-        entries = struct.pack('<IIIHHIIIHH', 0, first_length, 0, 0, 0, 0, len(base), first_length - mp_header, 0, 0)
-        mpf = b'\xff\xe2' + struct.pack('>H', mp_length - 2) + b'MPF\0' + directory + entries
+        mpf = mpf_segment(first_length, first_length - mp_header)
         picture = base[:2] + (mpf + xmp if mpf_first else xmp + mpf) + base[2:] + base
         (folder / 'pair.mpo').write_bytes(picture)
         subprocess.run([str(binary), '--photo-params', str(folder), str(dest), str(dest), '--force-gimbal'], check=True)

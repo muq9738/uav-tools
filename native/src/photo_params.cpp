@@ -78,6 +78,53 @@ xmlNode* djiDescription(xmlNode* node) {
     return nullptr;
 }
 struct Segment { size_t start = 0, length = 0; };
+struct MpEntries {
+    uint8_t* data;
+    uint32_t length;
+    ExifByteOrder order;
+};
+MpEntries mpEntries(Bytes& bytes, Segment mpf) {
+    auto header = bytes.data() + mpf.start + 6;
+    const auto size = mpf.length - 6; // payload after "MPF\0"
+    if (size < 8 || (std::memcmp(header, "II", 2) && std::memcmp(header, "MM", 2)))
+        throw std::runtime_error("MPO 索引头无效");
+    const auto order = header[0] == 'I' ? EXIF_BYTE_ORDER_INTEL : EXIF_BYTE_ORDER_MOTOROLA;
+    const auto directory = exif_get_long(header + 4, order);
+    if (directory > size - 2) throw std::runtime_error("MPO 索引目录无效");
+    const unsigned entries = exif_get_short(header + directory, order);
+    if (entries > (size - directory - 2) / 12) throw std::runtime_error("MPO 索引目录不完整");
+    for (unsigned i = 0; i < entries; ++i) {
+        auto tag = header + directory + 2 + i * 12;
+        if (exif_get_short(tag, order) != 0xb002) continue;
+        const auto length = exif_get_long(tag + 4, order), start = exif_get_long(tag + 8, order);
+        if (length < 16 || length % 16 || start > size || length > size - start)
+            throw std::runtime_error("MPO 图像索引不完整");
+        return {header + start, length, order};
+    }
+    throw std::runtime_error("MPO 缺少图像索引");
+}
+
+// An edit before MPF can leave the absolute first-image size stale. The offsets
+// from the MP header still point to the same secondary images.
+void repairSplitPrimarySize(Bytes& bytes, Segment mpf) {
+    const auto index = mpEntries(bytes, mpf);
+    const auto hasEndMarker = [&](uint64_t end) {
+        return end >= 2 && end <= bytes.size() && bytes[end - 2] == 0xff && bytes[end - 1] == 0xd9;
+    };
+    if (exif_get_long(index.data + 8, index.order) != 0) throw std::runtime_error("MPO 主图偏移无效");
+    if (hasEndMarker(exif_get_long(index.data + 4, index.order))) return;
+
+    uint32_t firstOffset = UINT32_MAX;
+    for (uint32_t i = 16; i < index.length; i += 16) {
+        auto offset = exif_get_long(index.data + i + 8, index.order);
+        if (offset) firstOffset = std::min(firstOffset, offset);
+    }
+    const uint64_t next = uint64_t(mpf.start) + 6 + firstOffset;
+    if (!hasEndMarker(next) || next > UINT32_MAX || bytes.size() - next < 2 || bytes[next] != 0xff || bytes[next + 1] != 0xd8)
+        throw std::runtime_error("MPO 主图结束位置与附图索引不符");
+    exif_set_long(index.data + 4, index.order, static_cast<uint32_t>(next));
+}
+
 struct Metadata {
     Segment xmp;
     Segment mpf;
@@ -90,21 +137,26 @@ struct Metadata {
 // Some DJI MPO files contain an XML packet straddling the EXIF boundary.
 // Restore a standard APP1 in the reserved space without moving either JPEG image.
 void restoreDjiPacket(Bytes& bytes, size_t exifStart, size_t exifEnd) {
-    constexpr size_t reserved = 8192;
-    constexpr std::string_view trailer = "<?xpacket end=\"w\"?>\n";
+    constexpr std::string_view trailerAndMarker = "<?xpacket end=\"w\"?>\n\xff\xe2";
     constexpr std::string_view closing = "</x:xmpmeta>";
     std::string_view data(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    if (data.size() - exifEnd < reserved + 8) return;
+    // A JPEG segment holds at most 65535 bytes including its length, plus its marker.
+    const auto trailer = data.substr(exifEnd, size_t(UINT16_MAX) + 4).find(trailerAndMarker);
+    if (trailer == std::string_view::npos) return;
+    const size_t reserved = trailer + trailerAndMarker.size() - 2;
     const size_t next = exifEnd + reserved;
-    if (data.substr(next - trailer.size(), trailer.size()) != trailer ||
-        bytes[next] != 0xff || bytes[next + 1] != 0xe2 || data.substr(next + 4, 4) != std::string_view("MPF\0", 4)) return;
+    if (reserved < 4 + sizeof(xmpHeader) || data.size() - next < 8 ||
+        data.substr(next + 4, 4) != std::string_view("MPF\0", 4)) return;
+    const size_t mpLength = (bytes[next + 2] << 8) | bytes[next + 3];
+    if (mpLength < 6 || mpLength > data.size() - next - 2) return;
     auto start = data.substr(exifStart, exifEnd - exifStart).rfind("<x:xmpmeta ");
     if (start == std::string_view::npos) return;
     start += exifStart;
-    auto end = data.substr(exifEnd, reserved).find(closing);
+    auto end = data.substr(exifEnd, trailer).find(closing);
     if (end == std::string_view::npos) return;
     auto xml = data.substr(start, exifEnd + end + closing.size() - start);
     if (xml.size() > reserved - 4 - sizeof(xmpHeader) || xml.find(djiUri) == std::string_view::npos) return;
+    if (mpLength > 6) repairSplitPrimarySize(bytes, {next + 2, mpLength});
     auto dest = bytes.data() + exifEnd;
     std::memmove(dest + 4 + sizeof(xmpHeader), xml.data(), xml.size());
     std::fill(dest + 4 + sizeof(xmpHeader) + xml.size(), dest + reserved, ' ');
@@ -162,33 +214,16 @@ Metadata metadata(Bytes& bytes) {
 bool hasFlight(const Json& a) { return a.contains("flightYaw") || a.contains("flightPitch") || a.contains("flightRoll"); }
 // MP offsets are relative to the MP header. Growing APP1 also grows the first image.
 void growMultiPicture(Bytes& bytes, const Metadata& m, unsigned delta) {
-    auto header = bytes.data() + m.mpf.start + 6;
-    const auto size = m.mpf.length - 6;
-    if (size < 8 || (std::memcmp(header, "II", 2) && std::memcmp(header, "MM", 2)))
-        throw std::runtime_error("MPO 索引头无效");
-    const auto order = header[0] == 'I' ? EXIF_BYTE_ORDER_INTEL : EXIF_BYTE_ORDER_MOTOROLA;
-    const auto directory = exif_get_long(header + 4, order);
-    if (directory > size - 2) throw std::runtime_error("MPO 索引目录无效");
-    const unsigned entries = exif_get_short(header + directory, order);
-    if (entries > (size - directory - 2) / 12) throw std::runtime_error("MPO 索引目录不完整");
-    for (unsigned i = 0; i < entries; ++i) {
-        auto tag = header + directory + 2 + i * 12;
-        if (exif_get_short(tag, order) != 0xb002) continue;
-        const auto length = exif_get_long(tag + 4, order), start = exif_get_long(tag + 8, order);
-        if (length < 16 || length % 16 || start > size || length > size - start)
-            throw std::runtime_error("MPO 图像索引不完整");
-        for (unsigned j = 0; j < length; j += 16) {
-            auto mp = header + start + j;
-            const bool primary = exif_get_long(mp + 8, order) == 0;
-            if (!primary && m.mpf.start > m.xmp.start) continue;
-            auto field = mp + (primary ? 4 : 8);
-            const auto old = exif_get_long(field, order);
-            if (old > UINT32_MAX - delta) throw std::runtime_error("MPO 图像偏移过大");
-            exif_set_long(field, order, old + delta);
-        }
-        return;
+    const auto index = mpEntries(bytes, m.mpf);
+    for (uint32_t i = 0; i < index.length; i += 16) {
+        auto mp = index.data + i;
+        const bool primary = exif_get_long(mp + 8, index.order) == 0;
+        if (!primary && m.mpf.start > m.xmp.start) continue;
+        auto field = mp + (primary ? 4 : 8);
+        const auto old = exif_get_long(field, index.order);
+        if (old > UINT32_MAX - delta) throw std::runtime_error("MPO 图像偏移过大");
+        exif_set_long(field, index.order, old + delta);
     }
-    throw std::runtime_error("MPO 缺少图像索引");
 }
 void compensate(Bytes& bytes, Metadata& m) {
     auto& a = m.row.at("attitude");

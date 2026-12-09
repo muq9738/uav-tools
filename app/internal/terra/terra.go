@@ -59,6 +59,7 @@ type failure struct {
 	Stage   string   `json:"stage"`
 	Error   string   `json:"error"`
 	Popups  []string `json:"popups"`
+	Home    *bool    `json:"home"` // set when recovery was attempted after a submission failure
 	Mission          // filled when Terra already created the mission before failing
 }
 
@@ -132,6 +133,13 @@ func run(ctx context.Context, result any, args ...string) error {
 		if f.MissionID != 0 {
 			msg += fmt.Sprintf("，已创建任务 %s（missionId %d），请勿重复提交", f.Name, f.MissionID)
 			e.Mission = &f.Mission
+		}
+		if f.Home != nil {
+			if *f.Home {
+				msg += "。Terra 已返回首页"
+			} else {
+				msg += "。Terra 未能自动返回首页，请处理当前界面后再接单"
+			}
 		}
 		e.Message = msg
 		return e

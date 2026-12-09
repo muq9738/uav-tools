@@ -54,6 +54,10 @@ func TestTerraLinkRoutes(t *testing.T) {
 		_ = json.NewDecoder(resp.Body).Decode(&out)
 		return resp.StatusCode, out
 	}
+	status, overview := do("GET", "", "", nil)
+	if runs, ok := overview["runs"].([]any); status != http.StatusOK || !ok || len(runs) != 0 {
+		t.Fatalf("empty overview: status %d, runs %#v; want 200 and []", status, overview["runs"])
+	}
 	if status, _ := do("PUT", "/settings", `{"enabled":true}`, nil); status != http.StatusForbidden {
 		t.Fatalf("settings without local settings header: %d", status)
 	}

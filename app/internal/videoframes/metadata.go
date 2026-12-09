@@ -219,15 +219,19 @@ func metadata(model string, p *position, w, h int, ms int64) []byte {
 		}
 		fields := []field{{0, 1, 4, []byte{2, 3, 0, 0}}, ascii(1, ns), {2, 5, 3, coordinate(p.lat)}, ascii(3, ew), {4, 5, 3, coordinate(p.lon)}}
 		attrs = fmt.Sprintf(` drone-dji:GpsLatitude="%.8f" drone-dji:GpsLongitude="%.8f"`, p.lat, p.lon)
-		// EXIF GPSAltitude is referenced to sea level. DJI's H/rel_alt uses the takeoff point.
+		// Terra needs an EXIF altitude for georeferenced output. XMP keeps the telemetry's vertical reference.
+		altitude := p.relativeAltitude
 		if p.absoluteAltitude != nil {
-			h := *p.absoluteAltitude
+			altitude = p.absoluteAltitude
+			attrs += fmt.Sprintf(` drone-dji:AbsoluteAltitude="%+.3f"`, *altitude)
+		}
+		if altitude != nil {
+			h := *altitude
 			sign := byte(0)
 			if h < 0 {
 				sign = 1
 			}
 			fields = append(fields, field{5, 1, 1, []byte{sign}}, field{6, 5, 1, rational(uint32(math.Round(math.Abs(h)*1000)), 1000)})
-			attrs += fmt.Sprintf(` drone-dji:AbsoluteAltitude="%+.3f"`, h)
 		}
 		if p.relativeAltitude != nil {
 			attrs += fmt.Sprintf(` drone-dji:RelativeAltitude="%+.3f"`, *p.relativeAltitude)

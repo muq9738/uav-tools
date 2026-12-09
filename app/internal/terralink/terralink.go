@@ -189,6 +189,10 @@ func (s *Store) SetSettings(v Settings) error {
 // Runs 返回最近执行记录的深拷贝，调用方可在锁外读取。
 func (s *Store) Runs() []Run {
 	s.mu.Lock()
+	if len(s.runs) == 0 {
+		s.mu.Unlock()
+		return []Run{}
+	}
 	data, err := json.Marshal(s.runs)
 	s.mu.Unlock()
 	var out []Run

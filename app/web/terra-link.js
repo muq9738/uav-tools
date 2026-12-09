@@ -135,8 +135,9 @@ export function setupTerraLink({ api }) {
     const list = $('terra-link-runs')
     if (!data) return
     const query = $('terra-link-search').value.trim().toLowerCase()
-    const runs = (data.runs || []).filter(run => !query || [run.taskId, run.name, run.env].some(v => (v || '').toLowerCase().includes(query))).slice(0, 50)
-    $('terra-link-count').textContent = String(data.runs.length)
+    const allRuns = data.runs ?? []
+    const runs = allRuns.filter(run => !query || [run.taskId, run.name, run.env].some(v => (v || '').toLowerCase().includes(query))).slice(0, 50)
+    $('terra-link-count').textContent = String(allRuns.length)
     list.replaceChildren(...runs.map(run => {
       const card = el('article', 'link-run')
       const head = el('header', 'link-run-head')

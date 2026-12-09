@@ -11,9 +11,11 @@ func TestFrameAltitudeMetadata(t *testing.T) {
 		millimetres                         uint32
 		below                               bool
 	}{
-		{name: "relative only", telemetry: "GPS (120.0037, 30.2402, 21), H 34.50m", relative: "+34.500"},
+		{name: "relative only", telemetry: "GPS (120.0037, 30.2402, 21), H 34.50m", relative: "+34.500", millimetres: 34500},
+		{name: "below takeoff", telemetry: "[latitude: 30.2 longitude: 120.0 rel_alt: -2.25]", relative: "-2.250", millimetres: 2250, below: true},
+		{name: "at takeoff", telemetry: "GPS (120.0, 30.2, 21), H 0m", relative: "+0.000"},
 		{name: "both references", telemetry: "[latitude: 30.2] [longitude: 120.0] [rel_alt: 35.0 abs_alt: -63.335]", relative: "+35.000", absolute: "-63.335", millimetres: 63335, below: true},
-		{name: "sea level", telemetry: "[latitude: 30.2 longitude: 120.0 abs_alt: 0]", absolute: "+0.000"},
+		{name: "sea level overrides relative", telemetry: "[latitude: 30.2 longitude: 120.0 rel_alt: 10 abs_alt: 0]", relative: "+10.000", absolute: "+0.000"},
 		{name: "horizontal only", telemetry: "GPS (120.0, 30.2, 21)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -42,9 +44,9 @@ func TestFrameAltitudeMetadata(t *testing.T) {
 				t.Fatal("missing horizontal coordinates")
 			}
 			ref, value := entry(gps, 5), entry(gps, 6)
-			if tc.absolute == "" {
+			if tc.absolute == "" && tc.relative == "" {
 				if ref != nil || value != nil {
-					t.Fatal("wrote EXIF GPSAltitude without an absolute altitude")
+					t.Fatal("wrote EXIF GPSAltitude without a telemetry height")
 				}
 			} else {
 				if ref == nil || value == nil || (ref[0] == 1) != tc.below {
