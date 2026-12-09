@@ -3,13 +3,14 @@
 
 import { setupCertificateSettings } from './certificate-settings.js'
 import { setupVideoImport } from './video-import.js'
+import { setupTerraLink } from './terra-link.js'
 
 const token = new URLSearchParams(location.search).get('token') || sessionStorage.getItem('token') || ''
 if (token) sessionStorage.setItem('token', token)
 
 const state = {
   config: null,
-  view: location.hash === '#settings' ? 'settings' : 'tasks',
+  view: location.hash === '#settings' ? 'settings' : location.hash === '#terra-link' ? 'terra-link' : 'tasks',
   jobs: [],
   search: '',
   pending: new Set(),
@@ -308,7 +309,7 @@ function applyJob(job) {
 let listRequest = 0
 async function refreshJobs() {
   const view = state.view
-  if (view === 'settings') return
+  if (view === 'settings' || view === 'terra-link') return
   const request = ++listRequest
   try {
     const result = await api(tools[view] ? `/api/${view}/jobs` : '/api/jobs')
@@ -733,23 +734,31 @@ function startPolling(path) {
 
 // ---------- 环境页 ----------
 
-$('#cleanup-artifacts').addEventListener('click', async event => {
-  if (!confirm('清理所有已完成任务登记的产物，包括最近 7 天的产物？文件删除后无法恢复。')) return
-  const button = event.currentTarget
+const cleanupDialog = $('#cleanup-dialog')
+const cleanupButton = $('#cleanup-artifacts')
+cleanupButton.addEventListener('click', () => cleanupDialog.showModal())
+$('#cleanup-confirm').addEventListener('click', async () => {
+  if (!cleanupDialog.open) return
+  cleanupDialog.close()
   const status = $('#cleanup-status')
-  button.disabled = true
-  status.textContent = '正在清理…'
+  cleanupButton.disabled = true
+  status.dataset.state = 'busy'
+  status.textContent = '正在清理任务产物…'
   try {
     const result = await api('/api/artifacts/cleanup', {method: 'POST', headers: {'X-Jinggou-Settings': '1'}})
-    status.textContent = `已清理 ${result.files} 个文件，释放 ${(result.bytes / 1048576).toFixed(1)} MiB，跳过 ${result.skipped} 项。`
+    const summary = result.files ? `已清理 ${result.files} 个文件，释放 ${(result.bytes / 1048576).toFixed(1)} MiB` : '本次没有清理文件'
+    status.textContent = summary + (result.skipped ? `，跳过 ${result.skipped} 项。` : '。')
+    status.dataset.state = 'done'
   } catch (error) {
-    status.textContent = error.message
+    status.textContent = `清理失败：${error.message}`
+    status.dataset.state = 'error'
   } finally {
-    button.disabled = false
+    cleanupButton.disabled = false
   }
 })
 
 const loadCertificateSettings = setupCertificateSettings({api, withToken, refreshDoctor: loadDoctor})
+const terraLink = setupTerraLink({api})
 
 function showView(view) {
   state.view = view
@@ -760,8 +769,11 @@ function showView(view) {
     if (active) item.setAttribute('aria-current','page')
     else item.removeAttribute('aria-current')
   }
-  $('#view-tasks').hidden = view === 'settings'
+  $('#view-tasks').hidden = view === 'settings' || view === 'terra-link'
   $('#view-settings').hidden = view !== 'settings'
+  $('#view-terra-link').hidden = view !== 'terra-link'
+  if (view === 'terra-link') return terraLink.show()
+  terraLink.hide()
   if (view === 'settings') { loadDoctor(); loadCertificateSettings(); return }
   $('#tasks-title').textContent = tool?.title || '工作台'
   $('#list-label').textContent = tool ? tool.title + '任务' : '全部任务'

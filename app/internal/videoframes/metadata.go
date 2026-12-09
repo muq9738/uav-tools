@@ -7,16 +7,17 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/muq9738/uav-tools/app/internal/process"
 )
 
 type position struct {
-	start, end       int64
-	lat, lon, height float64
-	relative         bool
+	start, end                         int64
+	lat, lon                           float64
+	absoluteAltitude, relativeAltitude *float64
 }
 
 var cueClock = regexp.MustCompile(`(\d+):(\d+):(\d+),(\d+) --> (\d+):(\d+):(\d+),(\d+)`)
@@ -56,22 +57,22 @@ func parseCues(s string) []position {
 		}
 		lat, a := values["latitude"]
 		lon, b := values["longitude"]
-		h, absolute := values["abs_alt"]
-		if !absolute {
-			var ok bool
-			h, ok = values["rel_alt"]
-			if !ok {
-				continue
-			}
+		if !a || !b || (lat == 0 && lon == 0) || math.Abs(lat) > 90 || math.Abs(lon) > 180 {
+			continue
 		}
-		if a && b && (lat != 0 || lon != 0) && math.Abs(lat) <= 90 && math.Abs(lon) <= 180 && math.Abs(h) < 100000 {
-			result = append(result, position{clock(t[1:5]), clock(t[5:]), lat, lon, h, !absolute})
+		p := position{start: clock(t[1:5]), end: clock(t[5:]), lat: lat, lon: lon}
+		if h, ok := values["abs_alt"]; ok && math.Abs(h) < 100000 {
+			p.absoluteAltitude = &h
 		}
+		if h, ok := values["rel_alt"]; ok && math.Abs(h) < 100000 {
+			p.relativeAltitude = &h
+		}
+		result = append(result, p)
 	}
 	return result
 }
 func subtitles(ctx context.Context, ff, path string) []position {
-	cmd := exec.CommandContext(ctx, ff, "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-i", path, "-map", "0:s:0", "-f", "srt", "pipe:1")
+	cmd := process.CommandContext(ctx, ff, "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-i", path, "-map", "0:s:0", "-f", "srt", "pipe:1")
 	data, err := cmd.Output()
 	if err != nil {
 		return nil
@@ -216,16 +217,22 @@ func metadata(model string, p *position, w, h int, ms int64) []byte {
 		if p.lon < 0 {
 			ew = "W"
 		}
-		sign := byte(0)
-		if p.height < 0 {
-			sign = 1
+		fields := []field{{0, 1, 4, []byte{2, 3, 0, 0}}, ascii(1, ns), {2, 5, 3, coordinate(p.lat)}, ascii(3, ew), {4, 5, 3, coordinate(p.lon)}}
+		attrs = fmt.Sprintf(` drone-dji:GpsLatitude="%.8f" drone-dji:GpsLongitude="%.8f"`, p.lat, p.lon)
+		// EXIF GPSAltitude is referenced to sea level. DJI's H/rel_alt uses the takeoff point.
+		if p.absoluteAltitude != nil {
+			h := *p.absoluteAltitude
+			sign := byte(0)
+			if h < 0 {
+				sign = 1
+			}
+			fields = append(fields, field{5, 1, 1, []byte{sign}}, field{6, 5, 1, rational(uint32(math.Round(math.Abs(h)*1000)), 1000)})
+			attrs += fmt.Sprintf(` drone-dji:AbsoluteAltitude="%+.3f"`, h)
 		}
-		gps = ifd(gpsStart, []field{{0, 1, 4, []byte{2, 3, 0, 0}}, ascii(1, ns), {2, 5, 3, coordinate(p.lat)}, ascii(3, ew), {4, 5, 3, coordinate(p.lon)}, {5, 1, 1, []byte{sign}}, {6, 5, 1, rational(uint32(math.Round(math.Abs(p.height)*1000)), 1000)}})
-		heightTag := "AbsoluteAltitude"
-		if p.relative {
-			heightTag = "RelativeAltitude"
+		if p.relativeAltitude != nil {
+			attrs += fmt.Sprintf(` drone-dji:RelativeAltitude="%+.3f"`, *p.relativeAltitude)
 		}
-		attrs = fmt.Sprintf(` drone-dji:GpsLatitude="%.8f" drone-dji:GpsLongitude="%.8f" drone-dji:%s="%+.3f"`, p.lat, p.lon, heightTag, p.height)
+		gps = ifd(gpsStart, fields)
 	}
 	tiff := bytes.Join([][]byte{[]byte("Exif\x00\x00II\x2a\x00\x08\x00\x00\x00"), ifd(8, root), exif, gps}, nil)
 	xmp := fmt.Sprintf(`<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:drone-dji="http://www.dji.com/drone-dji/1.0/" xmlns:uav-video="urn:aioutputchart:uav-video:1.0" uav-video:FrameTimeMilliseconds="%d"%s/></rdf:RDF></x:xmpmeta>`, ms, attrs)

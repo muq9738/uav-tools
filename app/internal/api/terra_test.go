@@ -1,7 +1,10 @@
 package api
 
 import (
+	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -24,5 +27,51 @@ func TestTerraRequiresLocalWindow(t *testing.T) {
 		if got := localTerraRequest(r); got != tc.allowed {
 			t.Errorf("origin %q, peer %q: got %t", tc.origin, tc.peer, got)
 		}
+	}
+}
+
+func TestTerraLinkRoutes(t *testing.T) {
+	server, _ := newTestServer(t, Options{DataDir: t.TempDir()})
+	base := server.URL + "/api/terra-link"
+	do := func(method, path, body string, headers map[string]string) (int, map[string]any) {
+		req, _ := http.NewRequest(method, base+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	if status, _ := do("PUT", "/settings", `{"enabled":true}`, nil); status != http.StatusForbidden {
+		t.Fatalf("settings without local settings header: %d", status)
+	}
+	if status, _ := do("GET", "", "", map[string]string{"Origin": "http://evil.example"}); status != http.StatusForbidden {
+		t.Fatalf("foreign origin accepted: %d", status)
+	}
+	if status, _ := do("POST", "/terra", `{"name":"a","photos":"/tmp"}`, nil); status != http.StatusConflict {
+		t.Fatalf("terra submit while disabled: %d", status)
+	}
+	status, s := do("PUT", "/settings", `{"enabled":true,"webhookUrl":""}`, map[string]string{"X-Jinggou-Settings": "1"})
+	if status != 200 || s["enabled"] != true {
+		t.Fatalf("enable: %d %v", status, s)
+	}
+	status, run := do("POST", "/events", `{"run":"c1","taskId":"2798","env":"aicadprod","name":"17_2798","node":"claim","state":"succeeded"}`, nil)
+	if status != 200 || run["state"] != "running" {
+		t.Fatalf("event: %d %v", status, run)
+	}
+	status, alert := do("POST", "/alerts", `{"run":"c1","env":"e","taskId":"2798","message":"图片下载失败"}`, nil)
+	if status != 200 || alert["webhook"] != "off" {
+		t.Fatalf("alert: %d %v", status, alert)
+	}
+	status, all := do("GET", "", "", nil)
+	runs, _ := all["runs"].([]any)
+	if status != 200 || len(runs) != 1 || len(all["nodes"].([]any)) != 14 || all["settings"].(map[string]any)["enabled"] != true {
+		t.Fatalf("overview: %d %v", status, all)
 	}
 }

@@ -8,11 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/muq9738/uav-tools/app/internal/jobs"
+	"github.com/muq9738/uav-tools/app/internal/process"
 )
 
 func (e *Exec) photoParams(ctx context.Context, spec jobs.Spec, sink jobs.Sink) (jobs.Result, error) {
@@ -36,8 +36,7 @@ func (e *Exec) photoParams(ctx context.Context, spec jobs.Spec, sink jobs.Sink) 
 	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(child, features.Path, args...)
-	configureCommand(cmd)
+	cmd := process.CommandContext(child, features.Path, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	pipe, err := cmd.StdoutPipe()

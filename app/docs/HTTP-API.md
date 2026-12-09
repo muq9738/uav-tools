@@ -39,6 +39,25 @@
 
 默认数据目录为系统配置目录下的 `uav-tools`。首次升级会迁移旧目录中的任务、日志及检查点。服务证书自动生成并复用；本机建模工作进程自动使用当前服务证书验证 HTTPS，远端服务仍需提供受信任且主机名匹配的证书。
 
+## 智图联动（codev 与 DJI Terra）
+
+左侧栏「工具 → 智图联动」提供开关、报错 webhook 和每个 codev 任务的节点拓扑。开关关闭时，codev 按原 GUI 流程操作 Terra，景构不接入。开关开启后，codev 每认领一个任务就读取一次开关；该任务通过景构在后台提交 Terra，并上报各节点状态和报错。节点顺序、codev 行为和完成依据见 [Codev 8.1 节点对照](CODEV-8.1-WORKFLOW.md)。
+
+以下接口只接受本机回环连接。浏览器请求必须带同源 Origin；codev 等本机程序不带 Origin。启用 `--token` 后同样需要令牌。修改设置的接口另外要求 `X-Jinggou-Settings: 1`。数据保存在 `<data-dir>/terra-link/`，执行记录最多保留最近 300 条。
+
+| 方法 | 路径 | 请求或结果 |
+| --- | --- | --- |
+| GET | `/api/terra-link` | `settings`、`nodes`（节点定义）和 `runs`（最近执行，最新在前） |
+| GET | `/api/terra-link/settings` | `{"enabled":true,"webhookUrl":"…"}`，codev 认领后读取 |
+| PUT | `/api/terra-link/settings` | 需设置头；保存开关与 webhook，留空 webhook 表示不推送 |
+| POST | `/api/terra-link/webhook-test` | 需设置头；`{"webhookUrl":"…"}`（可省略，默认使用已保存地址）发送测试卡片 |
+| POST | `/api/terra-link/events` | `{"run":"<claimId>","taskId":"2798","env":"aicadprod","name":"17_2798","source":"oss","node":"photoParams","state":"fallback","message":"…","detail":{}}` |
+| POST | `/api/terra-link/alerts` | `{"run","env","taskId","message"}`；配置了 webhook 时推送，返回 `webhook` 为 `sent`、`failed` 或 `off` |
+| POST | `/api/terra-link/terra` | `{"run","name","photos"}`；联动关闭时返回 409。后台建 Terra 可见光工程、导入照片并开始重建，返回回执（`state` 为 `queued` 或 `exists`、`missionId`、`uuid`、`missionDir`、`images`、`queuePosition`、`reconstruction3d`），同时写入 `terraCreate`、`terraImport`、`terraSubmit` 三个节点 |
+| GET | `/api/terra-link/terra?name=…` | 按名称查询 Terra 工程，返回 `reconstruction3d.status`（`running`、`ok`、`fail`、`stopped` 等）、进度及 `osgbMetadata` |
+
+节点状态包括 `pending`、`running`、`succeeded`、`failed`、`skipped` 和 `fallback`（例如补参失败后继续使用原图）。只要有节点失败，整次执行即为失败。`tilesUpload` 成功，或 `resultWriteback` 成功且 `tiles` 跳过，即为完成。webhook 卡片沿用 codev `card_err_msg.py` 的格式（`msg_type: interactive`，卡片 JSON 2.0，标题“大疆智图告警通知”）。群机器人无法上传图片，所以卡片不带截图；目前也不支持开启签名校验的机器人。Terra 后台提交要求 Terra 已在当前登录的 Windows 会话中运行，同一时间只操作一个任务，其余请求排队等待。
+
 ## 任务创建
 
 创建示例：
@@ -105,7 +124,11 @@ SSE 含 state/progress/log 等通知及任务快照，连接在 paused 时保持
 
 兼容接口的可选目标框位于 `options.settings.region`。抽帧允许选择已有照片的目录，禁止 `overwrite:true`。各工具独立执行，输出目录占用检查覆盖全部工具。任务提交后，关闭页面或断开连接均可继续执行。
 
-选帧阶段 `progress.stage=select`，`done` 是目前选中的帧数，导出阶段 `stage=export`，`total` 是待导出的照片数。暂停时保存跟踪状态与已选帧，继续后从已保存的选帧位置恢复。导出阶段暂停后会重新编码本次选定的帧。成功后的 `report` 包含 `photos`（输出目录）、`count`、`width`、`height`、`positioned`、`tracked` 和 `relative`。其中后三项分别统计带定位、按目标选区评分和使用相对高程的照片数量。
+选帧优先保留清晰帧。如果相邻两张主帧的时间差超过 0.5 秒，且无法在缩略图上直接匹配，程序会在两者之间查找一张与前后都有匹配和位移的帧，用于多视角重建。
+
+选帧阶段 `progress.stage=select`，`done` 是目前选中的帧数，导出阶段 `stage=export`，`total` 是待导出的照片数。暂停时保存跟踪状态与已选帧，继续后从已保存的选帧位置恢复。导出阶段暂停后会重新编码本次选定的帧。成功后的 `report` 包含 `photos`（输出目录）、`count`、`width`、`height`、`positioned`、`tracked` 和 `relative`。其中后三项分别统计带定位、按目标选区评分和仅有相对高度的照片数量。
+
+JPEG 的经纬度来自对应时刻的定位字幕。字幕中的绝对高度写入 EXIF `GPSAltitude` 和 XMP `AbsoluteAltitude`；相对起飞高度写入 XMP `RelativeAltitude`。只有相对高度时，补参生成的 POS 表会保留经纬度，`Z/Altitude` 留空。
 
 ## Photo metadata preparation
 

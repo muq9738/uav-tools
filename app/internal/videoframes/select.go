@@ -175,11 +175,18 @@ type candidate struct {
 	View    *image.Gray
 	Tracked bool
 }
+
+const (
+	selectionWindowMS = 500
+	minViewMotion     = .008 // fraction of thumbnail width
+)
+
 type selector struct {
 	Region   Region
 	Tracking bool
 	Previous *image.Gray
 	Window   []candidate
+	Tail     []candidate // trailing candidates of the preceding window, for an overlap check
 	Selected []candidate
 	Started  int64
 }
@@ -203,7 +210,7 @@ func (s *selector) add(p []byte, w, h int, c candidate) {
 	s.Previous = c.View
 	if len(s.Window) > 0 {
 		_, distance, ok := motion(s.Window[0].View, c.View, whole)
-		if c.MS-s.Started >= 500 || !ok || distance > .027 {
+		if c.MS-s.Started >= selectionWindowMS || !ok || distance > .027 {
 			s.flush()
 		}
 	}
@@ -216,20 +223,56 @@ func (s *selector) flush() {
 	if len(s.Window) == 0 {
 		return
 	}
-	best := s.Window[0]
-	for _, v := range s.Window[1:] {
+	window := s.Window
+	s.Window = s.Window[:0]
+	winner := 0
+	for i, v := range window {
+		best := window[winner]
 		if v.Tracked == best.Tracked && v.Score > best.Score || v.Tracked && !best.Tracked {
-			best = v
+			winner = i
 		}
 	}
-	s.Window = s.Window[:0]
+	best := window[winner]
 	if n := len(s.Selected); n > 0 {
-		prev := &s.Selected[n-1]
+		prev := s.Selected[n-1]
 		_, d, ok := motion(prev.View, best.View, whole)
-		if ok && d < .008 {
+		if ok && d < minViewMotion {
+			s.Tail = append(s.Tail[:0], window...)
 			return
 		}
-		prev.View = nil
+		s.Selected[n-1].View = nil
+		if !ok && best.MS-prev.MS > selectionWindowMS {
+			if bridge, found := overlapFrame(prev, best, s.Tail, window[:winner]); found {
+				bridge.View = nil
+				s.Selected = append(s.Selected, bridge)
+			}
+		}
 	}
 	s.Selected = append(s.Selected, best)
+	s.Tail = append(s.Tail[:0], window[winner+1:]...)
+}
+
+// When the two sharpest views cannot be matched directly, retain at most one
+// intermediate that matches both. The middle half of the interval shortens
+// both steps, and the minimum displacement rejects near-duplicates.
+func overlapFrame(prev, next candidate, tail, head []candidate) (candidate, bool) {
+	margin := (next.MS - prev.MS) / 4
+	var best candidate
+	found := false
+	for _, group := range [][]candidate{tail, head} {
+		for _, v := range group {
+			if v.MS < prev.MS+margin || v.MS > next.MS-margin || next.Tracked && !v.Tracked || found && v.Score <= best.Score {
+				continue
+			}
+			_, left, ok := motion(prev.View, v.View, whole)
+			if !ok || left < minViewMotion {
+				continue
+			}
+			_, right, ok := motion(v.View, next.View, whole)
+			if ok && right >= minViewMotion {
+				best, found = v, true
+			}
+		}
+	}
+	return best, found
 }

@@ -9,11 +9,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
 	"github.com/muq9738/uav-tools/app/internal/terra"
+	"github.com/muq9738/uav-tools/app/internal/terralink"
 )
 
 func localTerraRequest(r *http.Request) bool {
@@ -29,51 +29,197 @@ func localTerraRequest(r *http.Request) bool {
 	return host == "localhost" || net.ParseIP(host).IsLoopback()
 }
 
-func (s *Server) handleTerraReconstruction(w http.ResponseWriter, r *http.Request) {
-	if !s.options.Desktop || runtime.GOOS != "windows" {
-		writeError(w, 501, "Terra 对接需要 Windows 桌面版景构")
-		return
+// localClient 允许本机程序（codev，无 Origin）与本机景构页面访问智图联动接口，拒绝其他来源。
+func localClient(r *http.Request) bool {
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || !net.ParseIP(peer).IsLoopback() {
+		return false
 	}
-	if !localTerraRequest(r) {
-		writeError(w, 403, "请在本机景构窗口中启动重建")
-		return
+	return r.Header.Get("Origin") == "" || localTerraRequest(r)
+}
+
+// terraLinkRoutes 注册智图联动接口：页面读取配置、执行记录与节点拓扑；codev 上报节点、报错并通过景构提交 Terra 重建。
+func (s *Server) terraLinkRoutes(mux *http.ServeMux) {
+	const base = "/api/terra-link"
+	handle := func(pattern string, settings bool, fn func(http.ResponseWriter, *http.Request, *terralink.Store)) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if s.link == nil {
+				writeError(w, http.StatusNotImplemented, "智图联动不可用：景构未配置数据目录")
+				return
+			}
+			if settings && !LocalSettingsRequest(r) {
+				writeError(w, http.StatusForbidden, "请在本机景构窗口中修改智图联动设置")
+				return
+			}
+			if !settings && !localClient(r) {
+				writeError(w, http.StatusForbidden, "智图联动接口只接受本机请求")
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			fn(w, r, s.link)
+		})
 	}
+	handle("GET "+base, false, func(w http.ResponseWriter, r *http.Request, link *terralink.Store) {
+		writeJSON(w, http.StatusOK, map[string]any{"settings": link.Settings(), "nodes": terralink.Nodes, "runs": link.Runs()})
+	})
+	handle("GET "+base+"/settings", false, func(w http.ResponseWriter, r *http.Request, link *terralink.Store) {
+		writeJSON(w, http.StatusOK, link.Settings())
+	})
+	handle("PUT "+base+"/settings", true, func(w http.ResponseWriter, r *http.Request, link *terralink.Store) {
+		var v terralink.Settings
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&v); err != nil {
+			writeError(w, http.StatusBadRequest, "设置参数无效")
+			return
+		}
+		if err := link.SetSettings(v); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, link.Settings())
+	})
+	handle("POST "+base+"/webhook-test", true, func(w http.ResponseWriter, r *http.Request, link *terralink.Store) {
+		var v struct {
+			WebhookURL string `json:"webhookUrl"`
+		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&v)
+		if err := link.SendTest(r.Context(), v.WebhookURL); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"state": "sent"})
+	})
+	handle("POST "+base+"/events", false, func(w http.ResponseWriter, r *http.Request, link *terralink.Store) {
+		var ev terralink.Event
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&ev); err != nil {
+			writeError(w, http.StatusBadRequest, "节点参数无效")
+			return
+		}
+		run, err := link.Apply(ev)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, run)
+	})
+	handle("POST "+base+"/alerts", false, func(w http.ResponseWriter, r *http.Request, link *terralink.Store) {
+		var v struct {
+			Run     string `json:"run"`
+			Env     string `json:"env"`
+			TaskID  string `json:"taskId"`
+			Message string `json:"message"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&v); err != nil || strings.TrimSpace(v.Message) == "" {
+			writeError(w, http.StatusBadRequest, "报错参数无效")
+			return
+		}
+		writeJSON(w, http.StatusOK, link.Alert(r.Context(), v.Run, v.Env, v.TaskID, v.Message))
+	})
+	handle("POST "+base+"/terra", false, s.handleTerraSubmit)
+	handle("GET "+base+"/terra", false, func(w http.ResponseWriter, r *http.Request, link *terralink.Store) {
+		name := strings.TrimSpace(r.URL.Query().Get("name"))
+		if name == "" {
+			writeError(w, http.StatusBadRequest, "缺少任务名称")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+		defer cancel()
+		status, err := terra.Lookup(ctx, name)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, status)
+	})
+}
+
+// handleTerraSubmit 在联动开启时由景构后台完成 Terra 建工程、导入照片、开始重建，并把三个节点写入同一执行记录。
+func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link *terralink.Store) {
 	var req struct {
+		Run    string `json:"run"`
 		Name   string `json:"name"`
 		Photos string `json:"photos"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
-		writeError(w, 400, "任务参数无效")
+		writeError(w, http.StatusBadRequest, "任务参数无效")
+		return
+	}
+	// 执行记录不存在时（例如手动调用）不写节点，提交照常进行。
+	mark := func(node, state, message string, detail map[string]any) {
+		if req.Run != "" {
+			_, _ = link.Apply(terralink.Event{Run: req.Run, Node: node, State: state, Message: message, Detail: detail})
+		}
+	}
+	reject := func(status int, message string) {
+		mark("terraCreate", "failed", message, nil)
+		writeError(w, status, message)
+	}
+	if !link.Settings().Enabled {
+		reject(http.StatusConflict, "智图联动未开启")
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" || strings.ContainsAny(req.Name, `<>:"/\|?*`) || strings.ContainsAny(req.Name, "\r\n\x00") || req.Name == "." || req.Name == ".." {
-		writeError(w, 400, "请输入有效的任务名称")
+		reject(http.StatusBadRequest, "请输入有效的任务名称")
 		return
 	}
 	req.Photos = filepath.Clean(strings.TrimSpace(req.Photos))
 	if !filepath.IsAbs(req.Photos) {
-		writeError(w, 400, "请选择照片目录的绝对路径")
+		reject(http.StatusBadRequest, "请提供照片目录的绝对路径")
 		return
 	}
 	if info, err := os.Stat(req.Photos); err != nil || !info.IsDir() {
-		writeError(w, 400, "无法访问照片目录")
+		reject(http.StatusBadRequest, "无法访问照片目录")
 		return
 	}
-	if !s.terraMu.TryLock() {
-		writeError(w, 409, "景构正在向 Terra 提交其他任务")
-		return
-	}
+	s.terraMu.Lock() // Terra 前端同一时间只能操作一个任务，排队等待而不是拒绝。
 	defer s.terraMu.Unlock()
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	mark("terraCreate", "running", "", map[string]any{"name": req.Name})
+	ctx, cancel := context.WithTimeout(r.Context(), terra.ImportTimeout+5*time.Minute)
 	defer cancel()
-	if err := terra.Start(ctx, req.Name, req.Photos); err != nil {
+	receipt, err := terra.Submit(ctx, req.Name, req.Photos)
+	if err != nil {
+		node := "terraCreate"
+		var te *terra.Error
+		if errors.As(err, &te) {
+			switch te.Stage {
+			case "import":
+				node = "terraImport"
+			case "start":
+				node = "terraSubmit"
+			}
+			if node != "terraCreate" {
+				mark("terraCreate", "succeeded", "", missionDetail(te.Mission))
+			}
+			if node == "terraSubmit" {
+				mark("terraImport", "succeeded", "", nil)
+			}
+		}
+		mark(node, "failed", err.Error(), nil)
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			writeError(w, 504, "Terra 操作超时，请检查 Terra 中的任务状态")
+			writeError(w, http.StatusGatewayTimeout, "Terra 操作超时，请检查 Terra 中的任务状态")
 			return
 		}
-		writeError(w, 502, err.Error())
+		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]string{"state": "started", "name": req.Name})
+	created := "已创建"
+	if receipt.State == "exists" {
+		created = "已存在同名工程，未重复创建"
+	}
+	mark("terraCreate", "succeeded", created, missionDetail(&receipt.Mission))
+	if receipt.State == "exists" {
+		mark("terraImport", "skipped", "沿用已有工程", nil)
+		mark("terraSubmit", "skipped", "沿用已有工程，重建状态 "+receipt.Reconstruction3D.Status, nil)
+	} else {
+		mark("terraImport", "succeeded", "", map[string]any{"images": receipt.Images})
+		mark("terraSubmit", "succeeded", "已进入 Terra 建模队列", map[string]any{"queuePosition": receipt.QueuePosition})
+	}
+	writeJSON(w, http.StatusOK, receipt)
+}
+
+func missionDetail(m *terra.Mission) map[string]any {
+	if m == nil || m.MissionID == 0 {
+		return nil
+	}
+	return map[string]any{"missionId": m.MissionID, "uuid": m.UUID, "missionDir": m.MissionDir}
 }

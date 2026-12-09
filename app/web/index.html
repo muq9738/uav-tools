@@ -32,6 +32,10 @@
       </div>
       <div class="nav-section">
         <div class="nav-label">工具</div>
+        <button class="nav-item rail-item" data-view="terra-link" id="open-terra-link">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="12" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M8.3 7.1 15.7 10.9M8.3 16.9l7.4-3.8"/></svg>
+          <span>智图联动</span>
+        </button>
         <button class="nav-item rail-item" data-view="conversions" id="sidebar-add">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M8 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-3M14 5h5v5M19 5l-9 9"/><path d="M4 16h5v4"/></svg>
           <span>格式转换</span>
@@ -108,24 +112,67 @@
       <div id="banner" class="banner" role="status" aria-live="polite" hidden></div>
     </section>
 
+    <section id="view-terra-link" class="view" hidden>
+      <header class="page-head">
+        <h1>智图联动</h1>
+      </header>
+      <section class="settings-section" aria-labelledby="terra-link-heading">
+        <h2 id="terra-link-heading">codev 与 DJI Terra 联动</h2>
+        <div class="settings-panel">
+          <div class="setting-line">
+            <div><label for="terra-link-enabled">由景构操作 Terra</label><p id="terra-link-mode"></p></div>
+            <input type="checkbox" role="switch" class="switch" id="terra-link-enabled" aria-describedby="terra-link-mode" disabled>
+          </div>
+          <form class="setting-line" id="terra-link-form">
+            <div><label for="terra-link-webhook">报错 webhook</label><p>填写后，codev 的报错按原告警卡片格式推送到该飞书群机器人；留空则不推送。</p></div>
+            <div class="row link-webhook"><input id="terra-link-webhook" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"><button class="secondary" id="terra-link-save" disabled>保存</button><button type="button" class="secondary" id="terra-link-test" disabled>发送测试</button></div>
+          </form>
+          <p id="terra-link-status" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+      <section class="settings-section" aria-labelledby="terra-link-runs-heading">
+        <div class="page-head">
+          <h2 id="terra-link-runs-heading">任务节点 <span id="terra-link-count" class="count">0</span></h2>
+          <div class="search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-3.6-3.6"/></svg>
+            <input id="terra-link-search" type="search" placeholder="搜索任务 ID、名称或环境" aria-label="搜索联动任务">
+          </div>
+        </div>
+        <div id="terra-link-runs" class="link-runs"></div>
+        <p id="terra-link-empty" class="link-empty" hidden></p>
+      </section>
+    </section>
+
     <section id="view-settings" class="view" hidden>
       <header class="page-head">
         <h1>设置</h1>
       </header>
       <section class="settings-section" aria-labelledby="cleanup-heading">
         <h2 id="cleanup-heading">任务产物</h2>
-        <div class="doctor">
-          <p>应用启动时检查过期产物，之后每 24 小时清理完成超过 7 天的任务产物。仅清理有文件清单的成功任务。</p>
-          <button class="secondary" id="cleanup-artifacts">手动清理全部已完成产物</button>
-          <span id="cleanup-status" role="status" aria-live="polite"></span>
+        <div class="settings-panel">
+          <div class="setting-line">
+            <div><h3>自动清理</h3><p>启动时检查，此后每 24 小时清理一次过期产物。</p></div>
+            <div class="retention">保留 <strong>7</strong> 天</div>
+          </div>
+          <div class="setting-line">
+            <div><h3>手动清理</h3><p>清理成功任务登记的输出文件，包括最近 7 天的产物。</p></div>
+            <button id="cleanup-artifacts" class="cleanup-action" aria-haspopup="dialog">清理全部产物…</button>
+          </div>
+          <p id="cleanup-status" role="status" aria-live="polite"></p>
         </div>
       </section>
       <section class="settings-section" aria-labelledby="tls-heading">
         <h2 id="tls-heading">HTTPS 服务</h2>
-        <div class="doctor certificate-settings">
-          <div class="row-item"><label for="https-enabled" class="k">启用 HTTPS</label><div><input type="checkbox" id="https-enabled" disabled> <span id="https-address"></span></div></div>
-          <form class="row-item" id="cert-test"><label for="cert-url" class="k">测试 TLS 连接</label><div class="row"><input id="cert-url" type="url" required placeholder="https://主机:端口"><button class="secondary" id="cert-connect" disabled>测试连接</button></div></form>
-          <div class="note" role="status" id="cert-status" aria-live="polite"></div>
+        <div class="settings-panel certificate-settings">
+          <div class="setting-line">
+            <div><label for="https-enabled">启用 HTTPS</label><p id="https-address"></p></div>
+            <input type="checkbox" role="switch" id="https-enabled" aria-describedby="https-address" disabled>
+          </div>
+          <form class="setting-line" id="cert-test">
+            <label for="cert-url">测试 TLS 连接</label>
+            <div class="row"><input id="cert-url" type="url" required placeholder="https://主机:端口"><button class="secondary" id="cert-connect" disabled>测试连接</button></div>
+          </form>
+          <p role="status" id="cert-status" aria-live="polite"></p>
         </div>
       </section>
       <section class="settings-section" aria-labelledby="runtime-heading"><div class="page-head"><h2 id="runtime-heading">运行环境</h2>
@@ -138,6 +185,17 @@
     </section>
   </main>
 </div>
+
+<dialog id="cleanup-dialog" class="dialog small" aria-labelledby="cleanup-title" aria-describedby="cleanup-description">
+  <div class="form-content">
+    <h2 id="cleanup-title">清理全部任务产物？</h2>
+    <p id="cleanup-description">将删除所有成功任务登记的输出文件，包括最近 7 天的产物。删除后无法恢复。</p>
+  </div>
+  <div class="dialog-foot">
+    <button type="button" data-close="cleanup-dialog" autofocus>取消</button>
+    <button type="button" class="cleanup-confirm" id="cleanup-confirm">确认清理</button>
+  </div>
+</dialog>
 
 <dialog id="photos-dialog" class="dialog" aria-labelledby="photos-title">
   <div class="dialog-head"><h2 id="photos-title">图片补参</h2><button class="close" data-close="photos-dialog" aria-label="关闭">×</button></div>

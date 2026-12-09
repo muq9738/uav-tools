@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.6.27
+
+- Keep video-relative heights in DJI XMP and write EXIF GPS altitude only when telemetry supplies an absolute height.
+- Keep an intermediate video frame when it matches both sides of a gap between selected views.
+- Start FFmpeg in the background on Windows without opening a console window.
+- Show artifact retention and manual cleanup separately in Settings, with an in-app confirmation and cleanup results.
+- Add Terra Link under Tools: a switch lets codev hand DJI Terra operations to Jinggou, which creates the mission, imports photos and starts reconstruction in the background without the desktop. The page shows each codev task's node topology and pushes codev error cards to a configured Feishu webhook.
+
 ## 0.6.25
 
 - Refine upscaled JPEG luminance with three reference-frame back-projection passes after multi-frame fusion.

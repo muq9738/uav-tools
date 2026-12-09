@@ -9,11 +9,12 @@ import (
 	"io"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/muq9738/uav-tools/app/internal/process"
 )
 
 var showFrame = regexp.MustCompile(`\bn:\s*(\d+)\s+pts:\s*[-\d]+\s+pts_time:([^\s]+).*?\bs:(\d+)x(\d+)`)
@@ -36,7 +37,7 @@ type FramePreview struct {
 
 func Preview(ctx context.Context, ff, path string) (FramePreview, error) {
 	args := append(inputArgs(path), "-frames:v", "1", "-vf", "showinfo=checksum=0,scale=w='min(960,iw)':h=-2", "-c:v", "mjpeg", "-threads", "1", "-q:v", "3", "-f", "image2pipe", "pipe:1")
-	cmd := exec.CommandContext(ctx, ff, args...)
+	cmd := process.CommandContext(ctx, ff, args...)
 	var log bytes.Buffer
 	cmd.Stderr = &log
 	b, err := cmd.Output()
@@ -86,7 +87,7 @@ func scan(ctx context.Context, ff, path string, state *selectionCheckpoint, cont
 		filter = fmt.Sprintf("trim=start_frame=%d,%s", first, filter)
 	}
 	args := append(inputArgs(path), "-vf", filter, "-fps_mode", "passthrough", "-threads", "1", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
-	cmd := exec.CommandContext(ctx, ff, args...)
+	cmd := process.CommandContext(ctx, ff, args...)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -152,6 +153,7 @@ func scan(ctx context.Context, ff, path string, state *selectionCheckpoint, cont
 		return fmt.Errorf("视频解码失败：%w", err)
 	}
 	s.flush()
+	s.Tail = nil
 	if len(s.Selected) == 0 {
 		return fmt.Errorf("未读到可建模的视频帧")
 	}
@@ -174,7 +176,7 @@ func exportOriginal(ctx context.Context, ff, path, dir string, selected []candid
 		return err
 	}
 	args := append(inputArgs(path), "-v", "error", "-/filter:v", script, "-fps_mode", "passthrough", "-threads", "1", "-q:v", "2", "-huffman", "default", "-f", "image2", "-start_number", "0", "%08d.jpg")
-	cmd := exec.CommandContext(ctx, ff, args...)
+	cmd := process.CommandContext(ctx, ff, args...)
 	cmd.Dir = dir
 	if data, e := cmd.CombinedOutput(); e != nil {
 		return fmt.Errorf("JPEG 导出失败：%w %s", e, strings.TrimSpace(string(data)))
@@ -284,7 +286,7 @@ func ExtractControlled(ctx context.Context, ff, path, parent string, options Opt
 		if ci < len(cues) && cues[ci].start <= f.MS {
 			pos = &cues[ci]
 			result.Positioned++
-			if pos.relative {
+			if pos.absoluteAltitude == nil && pos.relativeAltitude != nil {
 				result.Relative++
 			}
 		}

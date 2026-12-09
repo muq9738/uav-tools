@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/muq9738/uav-tools/app/internal/jobs"
 	"github.com/muq9738/uav-tools/app/internal/runner"
+	"github.com/muq9738/uav-tools/app/internal/terralink"
 )
 
 // UpdaterInfo 报告应用内签名自动更新的状态。
@@ -65,6 +67,7 @@ type Server struct {
 	options Options
 	started time.Time
 	terraMu sync.Mutex
+	link    *terralink.Store
 }
 
 // New 构建 Server。
@@ -75,7 +78,15 @@ func New(options Options) (*Server, error) {
 	if options.Version == "" {
 		options.Version = "0.1.0"
 	}
-	return &Server{options: options, started: time.Now()}, nil
+	s := &Server{options: options, started: time.Now()}
+	if options.DataDir != "" {
+		link, err := terralink.Open(filepath.Join(options.DataDir, "terra-link"))
+		if err != nil {
+			return nil, fmt.Errorf("api: 读取智图联动数据失败: %w", err)
+		}
+		s.link = link
+	}
+	return s, nil
 }
 
 // Handler 返回完整路由。
@@ -111,6 +122,7 @@ func (s *Server) Handler() http.Handler {
 		s.handleCompatCreateTask(w, r)
 	})
 	mux.HandleFunc("POST /task/create", s.handleCompatCreateTask)
+	s.terraLinkRoutes(mux)
 	mux.Handle("GET /", s.staticHandler())
 	return s.authenticate(mux)
 }
