@@ -1,11 +1,17 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/muq9738/uav-tools/app/internal/jobs"
+	"github.com/muq9738/uav-tools/app/internal/terra"
+	"github.com/muq9738/uav-tools/app/internal/terralink"
 )
 
 func TestTerraRequiresLocalWindow(t *testing.T) {
@@ -71,7 +77,60 @@ func TestTerraLinkRoutes(t *testing.T) {
 	}
 	status, all := do("GET", "", "", nil)
 	runs, _ := all["runs"].([]any)
-	if status != 200 || len(runs) != 1 || len(all["nodes"].([]any)) != 14 || all["settings"].(map[string]any)["enabled"] != true {
+	if status != 200 || len(runs) != 1 || len(all["nodes"].([]any)) != 15 || all["settings"].(map[string]any)["enabled"] != true {
 		t.Fatalf("overview: %d %v", status, all)
 	}
+}
+
+func TestWatchReconstruction(t *testing.T) {
+	var got map[string]any
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		w.Write([]byte(`{"code":0}`))
+	}))
+	defer hook.Close()
+	server, err := New(Options{Manager: mustManager(t), DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.watchInterval = time.Millisecond
+	_ = server.link.SetSettings(terralink.Settings{Enabled: true, WebhookURL: hook.URL})
+	steps := map[string][]string{"ok": {"running", "running", "ok"}, "bad": {"running", "fail"}}
+	calls := map[string]int{}
+	server.lookup = func(_ context.Context, name string) (*terra.Status, error) {
+		seq := steps[name]
+		st := seq[min(calls[name], len(seq)-1)]
+		calls[name]++
+		m := terra.Mission{Name: name}
+		m.Reconstruction3D.Status, m.Reconstruction3D.Progress = st, float64(calls[name]*30)
+		return &terra.Status{Exists: true, Missions: []terra.Mission{m}}, nil
+	}
+	for _, run := range []string{"ok", "bad"} {
+		_, _ = server.link.Apply(terralink.Event{Run: run, TaskID: "2798", Env: "https://env", Node: "claim", State: "succeeded"})
+		server.watchReconstruction(run, run)
+	}
+	runs := map[string]terralink.Run{}
+	for _, r := range server.link.Runs() {
+		runs[r.ID] = r
+	}
+	if n := runs["ok"].Nodes["reconstruct"]; n.State != "succeeded" || len(runs["ok"].Alerts) != 0 {
+		t.Fatalf("ok: %+v %+v", n, runs["ok"].Alerts)
+	}
+	if n := runs["bad"].Nodes["reconstruct"]; n.State != "failed" || runs["bad"].State != "failed" || len(runs["bad"].Alerts) != 1 || runs["bad"].Alerts[0].Webhook != "sent" {
+		t.Fatalf("bad: %+v %+v", n, runs["bad"].Alerts)
+	}
+	card, _ := json.Marshal(got)
+	if !strings.Contains(string(card), "Terra 三维重建失败（任务名称：bad）") || !strings.Contains(string(card), "报错ID：2798") {
+		t.Fatalf("card %s", card)
+	}
+}
+
+func mustManager(t *testing.T) *jobs.Manager {
+	t.Helper()
+	manager, err := jobs.New(jobs.Config{Runner: &stubRunner{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	return manager
 }

@@ -532,6 +532,7 @@ button.cleanup-confirm:hover:not(:disabled) { background: #91382f; border-color:
 .topology-node.fallback .topology-dot { background: var(--warning); }
 .topology-node.skipped, .topology-node.off { opacity: .55; }
 .topology-node.skipped .topology-dot, .topology-node.off .topology-dot { background: transparent; border: 1px dashed #9aa7a1; }
+.link-end-error { margin: 0; padding: 8px 18px; border-top: 1px solid #edf0ee; color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
 .link-alerts { margin: 0; padding: 10px 18px 12px 34px; border-top: 1px solid #edf0ee; background: #fffaf9; color: #6b3b36; font-size: 12px; }
 .link-alerts li.failed { color: var(--danger); }
 

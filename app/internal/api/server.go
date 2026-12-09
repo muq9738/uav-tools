@@ -23,6 +23,7 @@ import (
 
 	"github.com/muq9738/uav-tools/app/internal/jobs"
 	"github.com/muq9738/uav-tools/app/internal/runner"
+	"github.com/muq9738/uav-tools/app/internal/terra"
 	"github.com/muq9738/uav-tools/app/internal/terralink"
 )
 
@@ -68,6 +69,9 @@ type Server struct {
 	started time.Time
 	terraMu sync.Mutex
 	link    *terralink.Store
+	// lookup 与 watchInterval 用于跟踪 Terra 三维重建，测试中可替换。
+	lookup        func(context.Context, string) (*terra.Status, error)
+	watchInterval time.Duration
 }
 
 // New 构建 Server。
@@ -78,13 +82,16 @@ func New(options Options) (*Server, error) {
 	if options.Version == "" {
 		options.Version = "0.1.0"
 	}
-	s := &Server{options: options, started: time.Now()}
+	s := &Server{options: options, started: time.Now(), lookup: terra.Lookup, watchInterval: 30 * time.Second}
 	if options.DataDir != "" {
 		link, err := terralink.Open(filepath.Join(options.DataDir, "terra-link"))
 		if err != nil {
 			return nil, fmt.Errorf("api: 读取智图联动数据失败: %w", err)
 		}
 		s.link = link
+		for run, name := range link.Watching() {
+			go s.watchReconstruction(run, name)
+		}
 	}
 	return s, nil
 }

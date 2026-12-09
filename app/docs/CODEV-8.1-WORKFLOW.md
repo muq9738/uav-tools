@@ -28,14 +28,19 @@ Windows 保持唤醒，使用已登录的会话及正常授权的 Terra。显示
 
 ## 景构已有的边界
 
-当前仓库已为抽帧、补参、切片实现独立队列、任务 ID、日志及状态查询，见 [HTTP API](HTTP-API.md)。三个工具各自成功只证明本工具的输出可用。景构左侧栏「工具 → 智图联动」已经接入以上节点，接口见 [HTTP API](HTTP-API.md#智图联动codev-与-dji-terra)。表格第一列的节点在 codev 中对应 `claim`、`source`、`frames`、`photoParams`、`inputCheck`、`terraCreate`、`terraImport`、`terraSubmit`、`reconstruct`、`modelUpload`、`framesPublish`、`resultWriteback`、`tiles` 和 `tilesUpload`。codev 只在认领成功后读取一次开关。开关关闭，或景构不可达时，codev 完全按原逻辑运行，包括 GUI 操作和飞书应用告警（含截图）。开关开启时，codev 改为：
+当前仓库已为抽帧、补参、切片实现独立队列、任务 ID、日志及状态查询，见 [HTTP API](HTTP-API.md)。三个工具各自成功只证明本工具的输出可用。景构左侧栏「工具 → 智图联动」已经接入以上节点，接口见 [HTTP API](HTTP-API.md#智图联动codev-与-dji-terra)。
 
-- 用 `POST /api/terra-link/terra` 代替 `dajing()` 的 GUI 操作；
-- 等待 Terra 重建结束（新增失败检测：`fail`、`stopped` 或找不到工程按建模失败处理）；
-- 逐个上报节点状态；
-- 报错改为交给景构，在填写了 webhook 时按原卡片格式推送。
+codev 的接入逻辑全部放在新文件 `codev2-win11-1/terra_link.py`。`main8.1_0.py` 只新增 14 行，不改动任何原有代码行：
 
-Terra 已有同名工程时：重建中或已成功就沿用；否则改用 `<名称>_<认领前 8 位>` 重新提交。codev 的改动位于 `anneng-ai-dj-code/codev2-win11-1/main8.1_0.py`。
+| 新增位置 | 作用 |
+| --- | --- |
+| `import terra_link` 与 `send_error_notification = terra_link.notifier(...)` | 联动开启时，报错交给景构，按原卡片格式推送 webhook |
+| `_process_single` 上的 `@terra_link.task` | 每个任务读取一次开关，登记执行记录，结束时上报 |
+| `get_oss_photo`、`extract_video_frames`、`prepare_photos`、`has_more_than_five_file`、`upload_folder_to_oss`、`_publish_video_frames`、`osgb_to_3dtiles`、`upload_folder2_to_oss` 上的 `@terra_link.node(...)` | 分别上报 `download`、`frames`、`photoParams`（异常记为 `fallback`）、`inputCheck`、`modelUpload`、`framesPublish`、`tiles`、`tilesUpload` |
+| `_update_status` 上的 `@terra_link.writeback` | 状态 8、9 记为 `resultWriteback`，10 记为 `tilesWriteback` |
+| `dajing()` 开头的两行分支 | 联动开启时调用 `terra_link.submit`，由景构后台建工程、导入照片、开始重建，返回值与 `dajing()` 相同 |
+
+开关关闭或景构不可达时，装饰器和分支直接调用原函数，行为与原流程一致，包括 GUI 操作和飞书应用告警（含截图）。`terraCreate`、`terraImport`、`terraSubmit` 和 `reconstruct` 由景构自己记录：Terra 受理后，景构每 30 秒查询一次三维重建进度。重建失败、停止或工程消失时，景构把节点记为失败并推送告警。codev 仍按原逻辑等待模型文件，不新增轮询。Terra 已有同名工程时，重建中或已成功就沿用；否则按建模失败处理。
 
 ### Terra 后台提交的实现方式
 

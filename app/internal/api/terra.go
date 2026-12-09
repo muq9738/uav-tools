@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -123,7 +124,9 @@ func (s *Server) terraLinkRoutes(mux *http.ServeMux) {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 		defer cancel()
-		status, err := terra.Lookup(ctx, name)
+		s.terraMu.Lock()
+		status, err := s.lookup(ctx, name)
+		s.terraMu.Unlock()
 		if err != nil {
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
@@ -214,7 +217,60 @@ func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link 
 		mark("terraImport", "succeeded", "", map[string]any{"images": receipt.Images})
 		mark("terraSubmit", "succeeded", "已进入 Terra 建模队列", map[string]any{"queuePosition": receipt.QueuePosition})
 	}
+	switch receipt.Reconstruction3D.Status {
+	case "ok":
+		mark("reconstruct", "succeeded", "Terra 中该工程已重建完成", nil)
+	case "running":
+		if req.Run != "" {
+			mark("reconstruct", "running", "等待 Terra 三维重建", map[string]any{"name": receipt.Name})
+			go s.watchReconstruction(req.Run, receipt.Name)
+		}
+	}
 	writeJSON(w, http.StatusOK, receipt)
+}
+
+// watchReconstruction 跟踪 Terra 三维重建并写入 reconstruct 节点，codev 不必轮询 Terra。
+// 重建失败、停止或工程消失时节点记为失败，并按告警卡片推送 webhook。
+func (s *Server) watchReconstruction(run, name string) {
+	mark := func(state, message string) {
+		_, _ = s.link.Apply(terralink.Event{Run: run, Node: "reconstruct", State: state, Message: message})
+	}
+	fail := func(message string) {
+		mark("failed", message)
+		if r, ok := s.link.Find(run); ok {
+			s.link.Alert(context.Background(), run, r.Env, r.TaskID, message)
+		}
+	}
+	last := -1
+	for deadline := time.Now().Add(72 * time.Hour); time.Now().Before(deadline); {
+		time.Sleep(s.watchInterval)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		s.terraMu.Lock()
+		status, err := s.lookup(ctx, name)
+		s.terraMu.Unlock()
+		cancel()
+		if err != nil {
+			continue // Terra 或景构暂时不可用时继续等待
+		}
+		if len(status.Missions) == 0 {
+			fail(fmt.Sprintf("Terra 中找不到工程（任务名称：%s）", name))
+			return
+		}
+		job := status.Missions[0].Reconstruction3D
+		switch job.Status {
+		case "ok":
+			mark("succeeded", "三维重建完成")
+			return
+		case "fail", "stopped":
+			fail(fmt.Sprintf("Terra 三维重建%s（任务名称：%s）", map[string]string{"fail": "失败", "stopped": "已停止"}[job.Status], name))
+			return
+		}
+		if p := int(job.Progress); p != last {
+			last = p
+			mark("running", fmt.Sprintf("三维重建 %d%%", p))
+		}
+	}
+	mark("failed", "72 小时内未等到 Terra 三维重建结束")
 }
 
 func missionDetail(m *terra.Mission) map[string]any {

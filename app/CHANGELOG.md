@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.6.28
+
+- Rework Terra Link around a minimal codev hook: codev reports nodes through decorators on its existing step functions and an end event, so its modeling script only gains a few lines.
+- Track DJI Terra reconstruction in Jinggou after submission, update the reconstruct node with progress, and alert the configured webhook when reconstruction fails, stops or the mission disappears.
+- Split the Terra Link topology into photo download, video frames, photo preparation, photo count check, Terra steps, model upload, frame publishing, result writeback, 3D Tiles conversion, upload and writeback.
+
 ## 0.6.27
 
 - Keep video-relative heights in DJI XMP and write EXIF GPS altitude only when telemetry supplies an absolute height.

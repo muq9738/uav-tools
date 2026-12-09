@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-// NodeDef 描述拓扑中的一个节点。Only 为 video 或 photo 时，该节点只属于对应素材分支。
+// NodeDef 描述拓扑中的一个节点。Only 为 oss 或 video 时，该节点只属于对应素材来源。
 type NodeDef struct {
 	Key   string `json:"key"`
 	Label string `json:"label"`
@@ -29,21 +29,23 @@ type NodeDef struct {
 }
 
 // Nodes 按 codev 8.1 的执行顺序列出节点，景构页面据此绘制拓扑。
+// codev 节点对应 main8.1_0.py 中加了 terra_link 装饰器的函数；Terra 节点由景构自己记录。
 var Nodes = []NodeDef{
 	{"claim", "认领任务", "接单", ""},
-	{"source", "准备素材", "素材", ""},
-	{"frames", "视频抽帧", "素材", "video"},
+	{"download", "下载照片", "素材", "oss"},
+	{"frames", "下载视频并抽帧", "素材", "video"},
 	{"photoParams", "照片补参", "素材", ""},
-	{"inputCheck", "建模输入检查", "素材", ""},
+	{"inputCheck", "照片数量检查", "素材", ""},
 	{"terraCreate", "创建 Terra 工程", "Terra", ""},
 	{"terraImport", "导入照片", "Terra", ""},
 	{"terraSubmit", "提交重建", "Terra", ""},
-	{"reconstruct", "重建执行", "Terra", ""},
+	{"reconstruct", "三维重建", "Terra", ""},
 	{"modelUpload", "上传模型成果", "成果", ""},
 	{"framesPublish", "发布抽帧照片", "成果", "video"},
 	{"resultWriteback", "回写建模结果", "成果", ""},
 	{"tiles", "OSGB 转 3D Tiles", "切片", ""},
-	{"tilesUpload", "上传切片并回写", "切片", ""},
+	{"tilesUpload", "上传 3D Tiles", "切片", ""},
+	{"tilesWriteback", "回写切片结果", "切片", ""},
 }
 
 var nodeKeys = func() map[string]bool {
@@ -87,13 +89,16 @@ type Run struct {
 	Name      string                `json:"name"`
 	Source    string                `json:"source,omitempty"`
 	State     string                `json:"state"`
+	EndedAt   *time.Time            `json:"endedAt,omitempty"`
+	EndError  string                `json:"endError,omitempty"`
 	CreatedAt time.Time             `json:"createdAt"`
 	UpdatedAt time.Time             `json:"updatedAt"`
 	Nodes     map[string]*NodeState `json:"nodes"`
 	Alerts    []Alert               `json:"alerts,omitempty"`
 }
 
-// Event 是 codev 或景构对某个节点的状态上报。
+// Event 是 codev 或景构对某个节点的状态上报。End 为 true 表示 codev 结束了本次执行，
+// 此时 Node 可为空，Message 为异常结束的原因。
 type Event struct {
 	Run     string         `json:"run"`
 	TaskID  string         `json:"taskId"`
@@ -104,6 +109,7 @@ type Event struct {
 	State   string         `json:"state"`
 	Message string         `json:"message"`
 	Detail  map[string]any `json:"detail"`
+	End     bool           `json:"end"`
 }
 
 const maxRuns = 300
@@ -180,13 +186,29 @@ func (s *Store) SetSettings(v Settings) error {
 	return nil
 }
 
-// Runs 返回最近的执行记录副本。
+// Runs 返回最近执行记录的深拷贝，调用方可在锁外读取。
 func (s *Store) Runs() []Run {
 	s.mu.Lock()
+	data, err := json.Marshal(s.runs)
+	s.mu.Unlock()
+	var out []Run
+	if err == nil {
+		_ = json.Unmarshal(data, &out)
+	}
+	return out
+}
+
+// Watching 返回三维重建仍在进行的执行记录及其 Terra 工程名，供景构重启后继续跟踪。
+func (s *Store) Watching() map[string]string {
+	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]Run, len(s.runs))
-	for i, r := range s.runs {
-		out[i] = *r
+	out := map[string]string{}
+	for _, r := range s.runs {
+		if n := r.Nodes["reconstruct"]; n != nil && n.State == "running" {
+			if name, ok := n.Detail["name"].(string); ok && name != "" {
+				out[r.ID] = name
+			}
+		}
 	}
 	return out
 }
@@ -197,11 +219,13 @@ func (s *Store) Apply(ev Event) (Run, error) {
 	if ev.Run == "" {
 		return Run{}, errors.New("缺少执行标识 run")
 	}
-	if !nodeKeys[ev.Node] {
-		return Run{}, fmt.Errorf("未知节点 %q", ev.Node)
-	}
-	if !nodeStates[ev.State] {
-		return Run{}, fmt.Errorf("未知节点状态 %q", ev.State)
+	if !(ev.End && ev.Node == "") {
+		if !nodeKeys[ev.Node] {
+			return Run{}, fmt.Errorf("未知节点 %q", ev.Node)
+		}
+		if !nodeStates[ev.State] {
+			return Run{}, fmt.Errorf("未知节点状态 %q", ev.State)
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -222,11 +246,18 @@ func (s *Store) Apply(ev Event) (Run, error) {
 			*dst = src
 		}
 	}
+	if ev.End && ev.Node == "" {
+		run.EndedAt, run.EndError = &now, strings.TrimSpace(ev.Message)
+		run.UpdatedAt = now
+		run.State = deriveState(run)
+		return *run, s.saveRuns()
+	}
 	node := run.Nodes[ev.Node]
 	if node == nil {
 		node = &NodeState{}
 		run.Nodes[ev.Node] = node
 	}
+	wasRunning := node.State == "running"
 	node.State, node.Message = ev.State, strings.TrimSpace(ev.Message)
 	if len(ev.Detail) > 0 {
 		if node.Detail == nil {
@@ -238,7 +269,10 @@ func (s *Store) Apply(ev Event) (Run, error) {
 	}
 	switch ev.State {
 	case "running":
-		node.StartedAt, node.FinishedAt = &now, nil
+		if !wasRunning || node.StartedAt == nil {
+			node.StartedAt = &now
+		}
+		node.FinishedAt = nil
 	case "pending":
 		node.StartedAt, node.FinishedAt = nil, nil
 	default:
@@ -265,18 +299,30 @@ func (s *Store) saveRuns() error {
 	return writeJSON(filepath.Join(s.dir, "runs.json"), s.runs)
 }
 
-// deriveState：任一节点失败即失败；切片回写成功，或建模结果回写成功且切片被跳过，即完成。
+// deriveState：任一节点失败或 codev 异常结束即失败；codev 正常结束即完成；否则进行中。
 func deriveState(r *Run) string {
-	is := func(key, state string) bool { n := r.Nodes[key]; return n != nil && n.State == state }
 	for _, n := range r.Nodes {
 		if n.State == "failed" {
 			return "failed"
 		}
 	}
-	if is("tilesUpload", "succeeded") || (is("resultWriteback", "succeeded") && is("tiles", "skipped")) {
+	switch {
+	case r.EndError != "":
+		return "failed"
+	case r.EndedAt != nil:
 		return "succeeded"
 	}
 	return "running"
+}
+
+// Find 返回执行记录的副本。
+func (s *Store) Find(id string) (Run, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r := s.find(id); r != nil {
+		return *r, true
+	}
+	return Run{}, false
 }
 
 // Alert 记录一次报错；配置了 webhook 时按 codev card_err_msg.py 的卡片格式发送到飞书群机器人。

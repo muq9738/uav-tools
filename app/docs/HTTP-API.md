@@ -41,7 +41,7 @@
 
 ## 智图联动（codev 与 DJI Terra）
 
-左侧栏「工具 → 智图联动」提供开关、报错 webhook 和每个 codev 任务的节点拓扑。开关关闭时，codev 按原 GUI 流程操作 Terra，景构不接入。开关开启后，codev 每认领一个任务就读取一次开关；该任务通过景构在后台提交 Terra，并上报各节点状态和报错。节点顺序、codev 行为和完成依据见 [Codev 8.1 节点对照](CODEV-8.1-WORKFLOW.md)。
+左侧栏「工具 → 智图联动」提供开关、报错 webhook 和每个 codev 任务的节点拓扑。开关关闭时，codev 按原 GUI 流程操作 Terra，景构不接入。开关开启后，codev 每认领一个任务就读取一次开关；该任务通过景构在后台提交 Terra，并上报各节点状态、结束事件和报错。节点顺序、codev 行为和完成依据见 [Codev 8.1 节点对照](CODEV-8.1-WORKFLOW.md)。
 
 以下接口只接受本机回环连接。浏览器请求必须带同源 Origin；codev 等本机程序不带 Origin。启用 `--token` 后同样需要令牌。修改设置的接口另外要求 `X-Jinggou-Settings: 1`。数据保存在 `<data-dir>/terra-link/`，执行记录最多保留最近 300 条。
 
@@ -51,12 +51,12 @@
 | GET | `/api/terra-link/settings` | `{"enabled":true,"webhookUrl":"…"}`，codev 认领后读取 |
 | PUT | `/api/terra-link/settings` | 需设置头；保存开关与 webhook，留空 webhook 表示不推送 |
 | POST | `/api/terra-link/webhook-test` | 需设置头；`{"webhookUrl":"…"}`（可省略，默认使用已保存地址）发送测试卡片 |
-| POST | `/api/terra-link/events` | `{"run":"<claimId>","taskId":"2798","env":"aicadprod","name":"17_2798","source":"oss","node":"photoParams","state":"fallback","message":"…","detail":{}}` |
+| POST | `/api/terra-link/events` | 节点：`{"run":"<claimId>","taskId":"2798","env":"<url_head>","name":"17_2798","source":"oss","node":"photoParams","state":"fallback","message":"…","detail":{}}`；结束：`{"run":"<claimId>","end":true,"message":"<异常原因，正常结束为空>"}` |
 | POST | `/api/terra-link/alerts` | `{"run","env","taskId","message"}`；配置了 webhook 时推送，返回 `webhook` 为 `sent`、`failed` 或 `off` |
-| POST | `/api/terra-link/terra` | `{"run","name","photos"}`；联动关闭时返回 409。后台建 Terra 可见光工程、导入照片并开始重建，返回回执（`state` 为 `queued` 或 `exists`、`missionId`、`uuid`、`missionDir`、`images`、`queuePosition`、`reconstruction3d`），同时写入 `terraCreate`、`terraImport`、`terraSubmit` 三个节点 |
+| POST | `/api/terra-link/terra` | `{"run","name","photos"}`；联动关闭时返回 409。后台建 Terra 可见光工程、导入照片并开始重建，返回回执（`state` 为 `queued` 或 `exists`、`missionId`、`uuid`、`missionDir`、`images`、`queuePosition`、`reconstruction3d`），同时写入 `terraCreate`、`terraImport`、`terraSubmit` 三个节点；重建进行中时景构每 30 秒查询一次，写入 `reconstruct` 节点，失败时推送告警 |
 | GET | `/api/terra-link/terra?name=…` | 按名称查询 Terra 工程，返回 `reconstruction3d.status`（`running`、`ok`、`fail`、`stopped` 等）、进度及 `osgbMetadata` |
 
-节点状态包括 `pending`、`running`、`succeeded`、`failed`、`skipped` 和 `fallback`（例如补参失败后继续使用原图）。只要有节点失败，整次执行即为失败。`tilesUpload` 成功，或 `resultWriteback` 成功且 `tiles` 跳过，即为完成。webhook 卡片沿用 codev `card_err_msg.py` 的格式（`msg_type: interactive`，卡片 JSON 2.0，标题“大疆智图告警通知”）。群机器人无法上传图片，所以卡片不带截图；目前也不支持开启签名校验的机器人。Terra 后台提交要求 Terra 已在当前登录的 Windows 会话中运行，同一时间只操作一个任务，其余请求排队等待。
+节点状态包括 `pending`、`running`、`succeeded`、`failed`、`skipped` 和 `fallback`（例如补参失败后继续使用原图）。codev 发送结束事件前，执行状态为进行中。结束后，若有节点失败或异常结束，执行记为失败；否则记为完成。webhook 卡片沿用 codev `card_err_msg.py` 的格式（`msg_type: interactive`，卡片 JSON 2.0，标题“大疆智图告警通知”）。群机器人无法上传图片，所以卡片不带截图；目前也不支持开启签名校验的机器人。Terra 后台提交要求 Terra 已在当前登录的 Windows 会话中运行，同一时间只操作一个任务，其余请求排队等待。
 
 ## 任务创建
 

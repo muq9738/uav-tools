@@ -5,7 +5,8 @@ const STATE_TEXT = {
   pending: '等待', running: '进行中', succeeded: '完成', failed: '失败', skipped: '跳过', fallback: '回退继续',
 }
 const RUN_TEXT = { running: '进行中', succeeded: '已完成', failed: '失败' }
-const SOURCE_TEXT = { video: '视频', oss: 'OSS 照片', local: '本地照片', photo: '照片' }
+const SOURCE_TEXT = { video: '视频', oss: 'OSS 照片', local: '本地照片' }
+const host = value => { try { return new URL(value).hostname } catch { return value } }
 
 export function setupTerraLink({ api }) {
   const $ = id => document.getElementById(id)
@@ -99,7 +100,7 @@ export function setupTerraLink({ api }) {
     return parts.join('\n')
   }
 
-  // 按阶段分列绘制节点；不属于本次素材分支的节点显示为“不适用”。
+  // 按阶段分列绘制节点；不属于本次素材来源的节点显示为“不适用”，任务结束后未走到的节点显示为“未执行”。
   function topology(run) {
     const wrap = el('div', 'topology')
     const phases = []
@@ -108,19 +109,18 @@ export function setupTerraLink({ api }) {
       if (!phase) phases.push(phase = { name: def.phase, nodes: [] })
       phase.nodes.push(def)
     }
-    const branch = run.source === 'video' ? 'video' : run.source ? 'photo' : ''
     phases.forEach((phase, index) => {
       if (index) wrap.append(el('div', 'topology-link'))
       const column = el('div', 'topology-phase')
       column.append(el('div', 'topology-phase-name', phase.name))
       for (const def of phase.nodes) {
         const state = run.nodes?.[def.key]
-        const off = !state && def.only && branch && def.only !== branch
+        const off = !state && def.only && run.source && def.only !== run.source
         const key = state?.state || (off ? 'off' : 'pending')
         const node = el('div', `topology-node ${key}`)
         node.append(el('span', 'topology-dot'))
         const text = el('div', 'topology-text')
-        text.append(el('span', 'topology-label', def.label), el('span', 'topology-state', off ? '不适用' : !state && run.state === 'failed' ? '未执行' : STATE_TEXT[key] || key))
+        text.append(el('span', 'topology-label', def.label), el('span', 'topology-state', off ? '不适用' : !state && run.endedAt ? '未执行' : STATE_TEXT[key] || key))
         if (state?.message) text.append(el('span', 'topology-message', state.message))
         node.append(text)
         node.title = nodeDetail(state) || def.label
@@ -135,16 +135,17 @@ export function setupTerraLink({ api }) {
     const list = $('terra-link-runs')
     if (!data) return
     const query = $('terra-link-search').value.trim().toLowerCase()
-    const runs = data.runs.filter(run => !query || [run.taskId, run.name, run.env].some(v => (v || '').toLowerCase().includes(query))).slice(0, 50)
+    const runs = (data.runs || []).filter(run => !query || [run.taskId, run.name, run.env].some(v => (v || '').toLowerCase().includes(query))).slice(0, 50)
     $('terra-link-count').textContent = String(data.runs.length)
     list.replaceChildren(...runs.map(run => {
       const card = el('article', 'link-run')
       const head = el('header', 'link-run-head')
       const title = el('div', 'link-run-title')
-      title.append(el('strong', '', run.name || run.taskId), el('span', 'sub', [`任务 ${run.taskId}`, run.env, SOURCE_TEXT[run.source] || run.source].filter(Boolean).join(' · ')))
+      title.append(el('strong', '', run.name || run.taskId), el('span', 'sub', [`任务 ${run.taskId}`, host(run.env), SOURCE_TEXT[run.source] || run.source, run.endedAt ? '' : 'codev 处理中'].filter(Boolean).join(' · ')))
       const badge = el('span', `badge ${run.state}`, RUN_TEXT[run.state] || run.state)
       head.append(title, badge, el('span', 'time', '更新于 ' + time(run.updatedAt)))
       card.append(head, topology(run))
+      if (run.endError) card.append(el('p', 'link-end-error', 'codev 异常结束：' + run.endError))
       if (run.alerts?.length) {
         const alerts = el('ul', 'link-alerts')
         for (const alert of run.alerts.slice(-3)) {
