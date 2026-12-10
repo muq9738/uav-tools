@@ -502,6 +502,7 @@ button.cleanup-confirm:hover:not(:disabled) { background: #91382f; border-color:
 
 /* 智图联动 */
 #view-terra-link { max-width: 1240px; }
+.terra-link-control { display: inline-flex; align-items: center; gap: 12px; }
 .link-webhook { width: min(100%, 560px); }
 .link-webhook input { height: 38px; padding: 0 10px; border: 1px solid #d6ded9; border-radius: 7px; color: var(--ink); font: 12px var(--mono); }
 .link-webhook button { flex: none; }

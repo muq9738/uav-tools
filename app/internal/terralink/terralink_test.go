@@ -38,6 +38,9 @@ func TestRunStateAndPersistence(t *testing.T) {
 	if !run.Nodes["reconstruct"].StartedAt.Equal(*first) || run.Nodes["reconstruct"].Detail["name"] != "17_2798" {
 		t.Fatalf("progress update reset the node: %+v", run.Nodes["reconstruct"])
 	}
+	if w := s.Watching(); w["c1"] != "17_2798" {
+		t.Fatalf("watching %v", w)
+	}
 	run, _ = s.Apply(Event{Run: "c1", End: true})
 	if run.State != "running" || run.EndedAt == nil {
 		t.Fatalf("reconstruction still running: %+v", run)
@@ -72,7 +75,7 @@ func TestRunStateAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := again.Settings(); got.Enabled || got.WebhookURL != "https://open.feishu.cn/hook/x" {
+	if got := again.Settings(); !got.Enabled || got.WebhookURL != "https://open.feishu.cn/hook/x" {
 		t.Fatalf("settings not persisted: %+v", got)
 	}
 	runs := again.Runs()

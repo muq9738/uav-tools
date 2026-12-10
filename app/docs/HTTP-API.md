@@ -40,18 +40,23 @@
 
 默认数据目录为系统配置目录下的 `uav-tools`。首次升级会迁移旧目录中的任务、日志及检查点。服务证书自动生成并复用；本机建模工作进程自动使用当前服务证书验证 HTTPS，远端服务仍需提供受信任且主机名匹配的证书。
 
-## Terra Link workflow events
+## Terra Link
 
-Local clients can report execution events and alerts under `/api/terra-link`. Desktop automation and mission polling were retired in v0.6.31. Start reconstruction in DJI Terra directly. Historical execution records remain available.
+本机程序通过 `/api/terra-link` 上报执行节点、查询状态及提交重建。景构需要能响应就绪检查的本机 Terra 接口才能开启接管。0.6.32 分发包尚未内置该连接端，在真实工作站会显示「未连接 DJI Terra」。
 
 | Method | Relative path | Result |
 | --- | --- | --- |
-| GET | / | Settings, workflow topology, and the most recent 300 runs |
-| GET / PUT | /settings | Read or save the webhook URL. The legacy enabled flag always returns false. |
-| GET / POST | /terra | HTTP 410 Gone |
-| POST | /events | Report a business node or end the caller's run. Legacy Terra nodes are read-only. |
+| GET | / | Settings (including connection state), workflow topology, and the most recent 300 runs |
+| GET / PUT | /settings | Read the current state or update `enabled` and/or `webhookUrl`. Enabling while disconnected returns 503. |
+| POST | /terra | Submit a local photo directory using `name`, absolute `photos`, and optional `run`, `taskId` and `client`. Returns 409 when disabled and 503 when disconnected. |
+| GET | /terra?name=… | Read matching missions, queue position, reconstruction state and progress. |
+| POST | /events | Report a business node or end the caller's run. Jinggou tracks the four Terra stages. |
 | POST | /alerts | Record a workflow error and optionally deliver it to the configured webhook. |
 | POST | /webhook-test | Send a test notification. |
+
+`enabled` 保存用户的选择，`connected` 表示本次本机连接检查成功，两者均为真时 `active` 为真。断线期间接管暂停，保留开关设置，以免已选择接管的旧版 codev 误入 Python GUI。用户随时可手动关闭接管。已经受理的任务按回执中的工程身份继续跟踪。
+
+成功回执包含 `state`（`queued` 或 `exists`）、`run`、实际工程的 `name`、`missionId`、`uuid`、`missionDir`、`queuePosition` 及 `reconstruction3d`。相同照片批次重试时，服务会核对工程身份及队列状态，再决定是否沿用已有工程。
 
 Requests require a loopback connection and any configured bearer token. Browser clients must use a same-origin URL. Settings writes and webhook tests also require the X-Jinggou-Settings header with value 1.
 

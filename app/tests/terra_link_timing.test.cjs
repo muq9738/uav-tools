@@ -50,8 +50,7 @@ class Element {
   }
 }
 
-test('run cards tick locally, freeze terminal durations, refresh recovery and stop on hide', async t => {
-  const { setupTerraLink } = await terraLink;
+function installTestDocument(t) {
   const ids = new Map();
   const previousDocument = global.document;
   global.document = {
@@ -66,6 +65,85 @@ test('run cards tick locally, freeze terminal durations, refresh recovery and st
     if (previousDocument === undefined) delete global.document;
     else global.document = previousDocument;
   });
+  return ids;
+}
+
+test('takeover waits for a connection, preserves the saved choice on loss, and ignores stale refreshes', async t => {
+  const { setupTerraLink } = await terraLink;
+  const ids = installTestDocument(t);
+  const intervals = new Map();
+  t.mock.method(global, 'setInterval', (fn, ms) => { intervals.set(ms, fn); return ms; });
+  t.mock.method(global, 'clearInterval', ms => intervals.delete(ms));
+  t.mock.method(global, 'setTimeout', () => 0);
+  let enabled = false;
+  let connected = false;
+  let pendingRead;
+  let failRead = false;
+  const writes = [];
+  const settings = () => ({ enabled, connected, active: enabled && connected, webhookUrl: '' });
+  const controller = setupTerraLink({ api: async (url, options) => {
+    if (options?.method === 'PUT') {
+      assert.equal(url, '/api/terra-link/settings');
+      const patch = JSON.parse(options.body);
+      writes.push(patch);
+      if (patch.enabled && !connected) throw new Error('Terra 已断开');
+      if (patch.enabled !== undefined) enabled = patch.enabled;
+      return settings();
+    }
+    assert.equal(url, '/api/terra-link');
+    if (failRead) throw new Error('服务不可达');
+    const result = { settings: settings(), runs: [], nodes: [] };
+    if (pendingRead) await pendingRead;
+    return result;
+  } });
+  t.after(() => controller.hide());
+  await controller.show();
+  const toggle = ids.get('terra-link-enabled');
+  const badge = ids.get('terra-link-connection');
+  const tick = () => intervals.get(4000)();
+  const change = checked => { toggle.checked = checked; return toggle.listeners.change({ target: toggle }); };
+  assert.equal(toggle.disabled, true);
+  assert.equal(badge.textContent, '未连接 DJI Terra');
+  connected = true;
+  await tick();
+  assert.equal(toggle.disabled, false);
+  assert.equal(badge.textContent, '已连接 DJI Terra');
+  let resolveRead;
+  pendingRead = new Promise(resolve => { resolveRead = resolve; });
+  const old = tick();
+  await change(true);
+  resolveRead();
+  await old;
+  pendingRead = null;
+  assert.equal(toggle.checked, true);
+  assert.deepEqual(writes, [{ enabled: true }]);
+  connected = false;
+  await tick();
+  assert.equal(badge.textContent, '未连接 DJI Terra');
+  assert.match(ids.get('terra-link-mode').textContent, /暂停/);
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.disabled, false, 'can turn off the saved choice while disconnected');
+  await change(false);
+  assert.equal(toggle.disabled, true);
+  failRead = true;
+  await tick();
+  assert.equal(badge.textContent, '连接状态未知');
+  assert.equal(toggle.disabled, true);
+  failRead = false;
+  connected = true;
+  await tick();
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, false);
+  connected = false; // Lost after rendering, before the enable request.
+  await change(true);
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, true);
+  assert.match(ids.get('terra-link-status').textContent, /断开/);
+});
+
+test('run cards tick locally, freeze terminal durations, refresh recovery and stop on hide', async t => {
+  const { setupTerraLink } = await terraLink;
+  const ids = installTestDocument(t);
   let now = start;
   t.mock.method(Date, 'now', () => now);
   const intervals = new Map();

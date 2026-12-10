@@ -116,8 +116,15 @@
         <h1>智图联动</h1>
       </header>
       <section class="settings-section" aria-labelledby="terra-link-heading">
-        <h2 id="terra-link-heading">Workflow notifications</h2>
+        <h2 id="terra-link-heading">DJI Terra 联动设置</h2>
         <div class="settings-panel">
+          <div class="setting-line">
+            <div><label for="terra-link-enabled">由景构操作 Terra</label><p id="terra-link-mode">正在检查本机连接…</p></div>
+            <div class="terra-link-control">
+              <span class="badge" id="terra-link-connection" role="status">检测中</span>
+              <input type="checkbox" role="switch" class="switch" id="terra-link-enabled" aria-describedby="terra-link-connection terra-link-mode" disabled>
+            </div>
+          </div>
           <form class="setting-line" id="terra-link-form">
             <div><label for="terra-link-webhook">报错 webhook</label><p>填写接收地址后，景构会通过 HTTP POST 推送错误通知。</p></div>
             <div class="row link-webhook"><input id="terra-link-webhook" type="url" placeholder="https://example.com/webhook"><button class="secondary" id="terra-link-save" disabled>保存</button><button type="button" class="secondary" id="terra-link-test" disabled>发送测试</button></div>

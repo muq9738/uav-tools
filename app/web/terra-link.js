@@ -29,6 +29,8 @@ export function setupTerraLink({ api }) {
   let timer = null
   let durationTimer = null
   let visible = false
+  let revision = 0
+  let connectionHint = '检测中'
   const durations = new Map()
 
   let sayTimer = null
@@ -40,15 +42,20 @@ export function setupTerraLink({ api }) {
   }
 
   async function save(patch) {
-    if (busy) return
+    if (busy || !data) return false
     busy = true
+    revision++
     lock()
     try {
-      const next = { ...data.settings, ...patch }
-      data.settings = await api('/api/terra-link/settings', { method: 'PUT', headers: settingsHeaders, body: JSON.stringify(next) })
-      say('webhook 已保存', 'done')
+      data.settings = await api('/api/terra-link/settings', { method: 'PUT', headers: settingsHeaders, body: JSON.stringify(patch) })
+      connectionHint = ''
+      let message = 'webhook 已保存'
+      if (patch.enabled !== undefined) message = data.settings.enabled ? '已开启 Terra 接管' : '已关闭 Terra 接管'
+      say(message, 'done')
+      return true
     } catch (error) {
       say(error.message, 'error')
+      return false
     } finally {
       busy = false
       renderSettings()
@@ -56,22 +63,52 @@ export function setupTerraLink({ api }) {
   }
 
   function lock() {
+    const settings = data?.settings
+    const canEnable = !connectionHint && settings?.connected
+    $('terra-link-enabled').disabled = busy || (!canEnable && !settings?.enabled)
     for (const id of ['terra-link-save', 'terra-link-test']) $(id).disabled = busy || !data
   }
 
   function renderSettings() {
     lock()
-    if (!data) return
+    const settings = data?.settings
+    const badge = $('terra-link-connection')
+    const connected = !connectionHint && settings?.connected
+    const status = connectionHint || (connected ? '已连接 DJI Terra' : '未连接 DJI Terra')
+    if (badge.textContent !== status) badge.textContent = status
+    badge.className = connected ? 'badge succeeded' : 'badge'
+    badge.title = settings?.connectionError || ''
+    $('terra-link-enabled').checked = !!settings?.enabled
+    let mode = '连接本机 DJI Terra 后可以开启接管。'
+    if (connectionHint === '检测中') mode = '正在检查本机连接…'
+    else if (settings?.enabled) mode = connected ? '景构将为 codev 提交重建任务。' : '接管已暂停，连接恢复后可继续提交。'
+    else if (connected) mode = '开启后，由景构向 Terra 提交重建任务。'
+    $('terra-link-mode').textContent = mode
+    if (!settings) return
     if (document.activeElement !== $('terra-link-webhook') && !$('terra-link-webhook').dataset.dirty) {
       $('terra-link-webhook').value = data.settings.webhookUrl || ''
     }
   }
 
+  $('terra-link-enabled').addEventListener('change', async event => {
+    const toggle = event.target
+    const enabled = toggle.checked
+    const hadFocus = document.activeElement === toggle
+    toggle.checked = !!data?.settings.enabled
+    say(enabled ? '正在开启 Terra 接管…' : '正在关闭 Terra 接管…')
+    if (!await save({ enabled })) await refresh()
+    if (hadFocus && visible && !toggle.disabled && document.activeElement === document.body) {
+      toggle.focus({ preventScroll: true })
+    }
+  })
   $('terra-link-webhook').addEventListener('input', event => { event.target.dataset.dirty = '1' })
   $('terra-link-form').addEventListener('submit', async event => {
     event.preventDefault()
-    await save({ webhookUrl: $('terra-link-webhook').value.trim() })
-    delete $('terra-link-webhook').dataset.dirty
+    const field = $('terra-link-webhook')
+    const submitted = field.value
+    if (await save({ webhookUrl: submitted.trim() }) && field.value === submitted) {
+      delete field.dataset.dirty
+    }
   })
   $('terra-link-test').addEventListener('click', async () => {
     if (busy) return
@@ -182,17 +219,31 @@ export function setupTerraLink({ api }) {
   }
 
   async function refresh() {
+    if (busy || !visible) return
+    const request = ++revision
     try {
-      data = await api('/api/terra-link')
+      const next = await api('/api/terra-link')
+      if (request !== revision || !visible) return
+      data = next
+      if (connectionHint === '连接状态未知') say('')
+      connectionHint = ''
       renderSettings()
       renderRuns()
     } catch (error) {
+      if (request !== revision || !visible) return
+      connectionHint = '连接状态未知'
+      if (data) data.settings = { ...data.settings, connected: false, active: false, connectionError: error.message }
+      renderSettings()
       say('无法读取智图联动数据：' + error.message, 'error')
     }
   }
 
   return {
     async show() {
+      if (!visible) {
+        connectionHint = '检测中'
+        renderSettings()
+      }
       visible = true
       await refresh()
       if (!visible) return
@@ -203,6 +254,7 @@ export function setupTerraLink({ api }) {
     },
     hide() {
       visible = false
+      revision++
       clearInterval(timer)
       clearInterval(durationTimer)
       timer = durationTimer = null

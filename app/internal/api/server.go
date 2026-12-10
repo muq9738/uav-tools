@@ -19,10 +19,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/muq9738/uav-tools/app/internal/jobs"
 	"github.com/muq9738/uav-tools/app/internal/runner"
+	"github.com/muq9738/uav-tools/app/internal/terra"
 	"github.com/muq9738/uav-tools/app/internal/terralink"
 )
 
@@ -46,6 +48,7 @@ type Options struct {
 	Desktop     bool
 	HTTPSAddr   string
 	ServiceTLS  *ServiceTLS
+	Terra       terra.Workstation
 	// Picker 只在桌面模式下提供，用于调起系统目录选择器。
 	Picker    func(ctx context.Context) (string, error)
 	PickVideo func(context.Context) (string, error)
@@ -67,6 +70,11 @@ type Server struct {
 	options Options
 	started time.Time
 	link    *terralink.Store
+
+	terraMu         sync.Mutex // serializes mission lookup, submission and batch records
+	terraSettingsMu sync.Mutex // serializes partial updates from settings clients
+	watching        sync.Map
+	watchInterval   time.Duration
 	// eventResync 是事件流用快照校正丢弃通知的周期，测试中可缩短。
 	eventResync time.Duration
 }
@@ -82,13 +90,18 @@ func New(options Options) (*Server, error) {
 	if options.Version == "" {
 		options.Version = "0.1.0"
 	}
-	s := &Server{options: options, started: time.Now()}
+	s := &Server{options: options, started: time.Now(), watchInterval: 30 * time.Second}
 	if options.DataDir != "" {
 		link, err := terralink.Open(filepath.Join(options.DataDir, "terra-link"))
 		if err != nil {
 			return nil, fmt.Errorf("api: 读取智图联动数据失败: %w", err)
 		}
 		s.link = link
+		if options.Terra != nil {
+			for run, name := range link.Watching() {
+				s.startWatching(run, name)
+			}
+		}
 	}
 	return s, nil
 }

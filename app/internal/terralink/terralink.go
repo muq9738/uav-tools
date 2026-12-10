@@ -102,7 +102,6 @@ func Open(dir string) (*Store, error) {
 	if err := readJSON(filepath.Join(dir, "settings.json"), &s.settings); err != nil {
 		return nil, err
 	}
-	s.settings.Enabled = false // Legacy submission capability is permanently retired.
 	if err := readJSON(filepath.Join(dir, "runs.json"), &s.runs); err != nil {
 		return nil, err
 	}
@@ -149,7 +148,6 @@ func (s *Store) Settings() Settings {
 
 // SetSettings 校验并保存配置；webhook 为空表示不发送报错通知。
 func (s *Store) SetSettings(v Settings) error {
-	v.Enabled = false
 	v.WebhookURL = strings.TrimSpace(v.WebhookURL)
 	if v.WebhookURL != "" {
 		u, err := url.Parse(v.WebhookURL)
@@ -182,6 +180,21 @@ func (s *Store) Runs() []Run {
 	for i := range out {
 		if len(out[i].Topology) == 0 {
 			out[i].Topology = observedTopology(&out[i])
+		}
+	}
+	return out
+}
+
+// Watching returns active reconstruction missions to resume tracking after a restart.
+func (s *Store) Watching() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string)
+	for _, r := range s.runs {
+		if n := r.Nodes["reconstruct"]; n != nil && n.State == "running" {
+			if name, ok := n.Detail["name"].(string); ok && name != "" {
+				out[r.ID] = name
+			}
 		}
 	}
 	return out

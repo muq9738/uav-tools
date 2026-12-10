@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.6.32
+
+**DJI Terra availability.** The packaged app displays **Disconnected** on a real workstation. Live reconstruction requires a local DJI Terra connector, which is still pending. The codev submission and reconnection tests used a simulated workstation.
+
+- Show connection status beside the Terra takeover switch. Enabling the switch requires a successful connection check. Losing the connection pauses submissions and preserves the operator’s choice.
+- Restore codev’s `POST /api/terra-link/terra` submission and mission lookup endpoints. Recheck the connection and the switch before accepting work, and use the photo batch and mission identity to recognize retries.
+- Keep keyboard focus on the switch after saving and ignore stale status responses when the operator changes the setting.
+
 ## 0.6.31
 
 - Retire automatic DJI Terra control on Windows. Use DJI Terra directly to start reconstruction. Terra Link continues to record workflow events, run durations, and webhook alerts.
