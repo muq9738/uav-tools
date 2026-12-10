@@ -11,7 +11,9 @@ description: Build, test, package, or release this repository's Windows x64 and 
 | macOS ARM64 | Local Apple Silicon Mac | Native and Go tests, packaged App/CLI parity, DMG and signed update archive |
 | Linux | Paused | Skip Linux builds and release artifacts until requested |
 
-Use English for commit messages, annotated tags, workflow names, and release notes. Run the commands below from the repository root unless a command changes directories. Windows packaging is local; [Windows Build and Release](../../../.github/workflows/release.yml) is optional reference coverage, not the release path.
+Use English for commit messages, annotated tags, workflow names, and release notes. Run the commands below from the repository root unless a command changes directories.
+
+Only [Build and Release](../../../.github/workflows/release.yml) can publish a usable release: it signs the update archives with `MYGO_UPDATER_PRIVATE_KEY`, which exists only as a repository secret. Local builds cannot sign, and an unsigned release makes every client's update check fail with HTTP 404 for `update-<platform>.json`. Build locally to verify, then tag to publish.
 
 ## Windows x64 (cross build on macOS)
 
@@ -72,14 +74,24 @@ Prerequisites: Xcode command line tools, CMake, Ninja, Go, Python 3, `brew insta
 ## Publish a version
 
 1. Set the version in `app/mygo.json` and the Go entry point, and add the English release notes to `app/CHANGELOG.md`.
-2. Run both platform tests, build the macOS DMG and the Windows installer, and record `shasum -a 256` for each artifact.
-3. Commit, push `main`, and push the annotated `v<version>` tag with `git push --atomic github main refs/tags/v<version>`.
-4. Create the release with both verified artifacts and `SHA256SUMS`, publish it, then confirm the public download URLs and that downloaded files match the recorded hashes.
+2. Verify both platforms locally: the macOS flow above, and the Wine flow for Windows. These artifacts are evidence only; do not upload them.
+3. Commit, push `main`, and push the annotated tag. The tag run builds and signs both platforms on `windows-2022`, `macos-15`, and stages the release on `ubuntu-24.04`; `macos-14` is not schedulable in this repository.
 
    ```bash
-   gh release create "v<version>" --verify-tag --draft --repo muq9738/uav-tools --title "v<version>" \
-     --notes-file <notes> app/dist/v<version>/*
-   gh release edit "v<version>" --repo muq9738/uav-tools --draft=false --latest
+   git push --atomic github main refs/tags/v<version>
    ```
 
-5. Delete or publish leftover draft releases from earlier attempts; drafts still appear at the top of the releases page for maintainers and make the newest version look out of order.
+   The staging job creates the release as a draft when it does not exist and always uploads with `--clobber`, so a release that already published an installer gets the signed archives and manifests added, and `SHA256SUMS` is regenerated from the uploaded files.
+4. Publish the staged draft and verify the feed the clients read:
+
+   ```bash
+   gh release edit "v<version>" --repo muq9738/uav-tools --draft=false --latest
+   for m in update-windows-amd64.json update-darwin-arm64.json; do
+     curl -fsSL -o /dev/null -w "%{http_code} $m\n" \
+       "https://github.com/muq9738/uav-tools/releases/latest/download/$m"
+   done
+   ```
+
+   Both manifests must answer 200. Verify a signature by downloading the archive named by the manifest, hashing it, and checking the Ed25519 signature against `updates.publicKey` in `app/mygo.json`; the app rejects an unsigned or mismatched archive silently, so check before announcing.
+5. Install the published Windows installer under Wine with `app/tests/verify_windows_wine.py` and confirm `SHA256SUMS` with `shasum -a 256 -c`.
+6. Delete leftover draft releases from earlier attempts; drafts still appear at the top of the releases page for maintainers and make the newest version look out of order.
