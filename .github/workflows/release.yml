@@ -1,4 +1,4 @@
-name: Windows Build and Release
+name: Build and Release
 on:
   push:
     branches: [main]
@@ -115,19 +115,68 @@ jobs:
           name: windows-package
           path: app/dist/windows-amd64/
 
-  release:
-    name: Stage Windows release assets
+  macos:
+    name: macOS ARM64
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: windows
-    runs-on: windows-2022
+    runs-on: macos-14
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        run: brew install cmake ninja openscenegraph libtiff libpng libxml2 sqlite libexif jpeg-turbo
+      - name: Test distribution contracts
+        run: python3 -m unittest discover -s app/tests -p 'test_*.py' -v
+      - name: Build, test and verify portable runtime
+        run: |
+          python3 app/scripts/build.py --sdk-prefix "$(brew --prefix)" --skip-desktop
+          python3 app/scripts/build.py --verify-package app/dist/darwin-arm64/portable
+          input=$(find app/build/darwin-arm64 -name 'texture+alpha.osgb' -print -quit)
+          python3 app/tests/verify_parity.py --package app/dist/darwin-arm64/portable \
+            --input "$input" --srs ENU:31.2,121.4,10 --evidence .agents-debug/ci/mac-parity
+      - name: Package signed release
+        working-directory: app
+        shell: bash
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          test -n "$MYGO_UPDATER_PRIVATE_KEY"
+          go tool mygo build --platform darwin/arm64
+      - name: Finalize and verify distribution
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: python3 app/scripts/build.py --finalize-package app/dist/darwin-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          if-no-files-found: error
+          path: |
+            app/dist/darwin-arm64/osgb-tiles-*.dmg
+            app/dist/darwin-arm64/*-darwin-arm64.tar.gz
+            app/dist/darwin-arm64/update-darwin-arm64.json
+            app/dist/darwin-arm64/*-darwin-arm64.delta
+
+  release:
+    name: Stage release assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: windows-release
+          pattern: '*-release'
           path: release-assets
+          merge-multiple: true
       - name: Upload verified files to the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -137,13 +186,19 @@ jobs:
           version="${tag#v}"
           test -s "release-assets/osgb-tiles-setup-$version-amd64.exe"
           test -s "release-assets/osgb-tiles-$version-windows-amd64.tar.gz"
-          test -s release-assets/update-windows-amd64.json
+          test -s "release-assets/update-windows-amd64.json"
+          test -s "release-assets/osgb-tiles-$version-arm64.dmg"
+          test -s "release-assets/osgb-tiles-$version-darwin-arm64.tar.gz"
+          test -s "release-assets/update-darwin-arm64.json"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             awk -v heading="## $version" '$0 == heading {found=1; next} found && /^## / {exit} found {print}' app/CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
             grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"
             gh release create "$tag" --verify-tag --draft --title "$tag" --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
-          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]; then
-            gh release upload "$tag" release-assets/* --clobber
-          gh release view "$tag" --json assets,tagName
+          # 已有的 release（例如本版本先发出安装包）也补齐签名产物，安装包以本次构建为准。
+          gh release upload "$tag" release-assets/* --clobber
+          (cd release-assets && sha256sum *.dmg *.exe *.tar.gz update-*.json *.delta 2>/dev/null > SHA256SUMS || true)
+          if [ -s release-assets/SHA256SUMS ]; then
+            gh release upload "$tag" release-assets/SHA256SUMS --clobber
           fi
+          gh release view "$tag" --json tagName,isDraft,assets
