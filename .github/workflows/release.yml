@@ -128,7 +128,7 @@ jobs:
         with:
           name: windows-release
           path: release-assets
-      - name: Upload verified files to the draft release
+      - name: Upload verified files to the release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -145,4 +145,5 @@ jobs:
           fi
           if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]; then
             gh release upload "$tag" release-assets/* --clobber
+          gh release view "$tag" --json assets,tagName
           fi
