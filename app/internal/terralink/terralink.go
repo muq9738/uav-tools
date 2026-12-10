@@ -89,6 +89,8 @@ type Store struct {
 	settings Settings
 	runs     []*Run // 最新在前
 	client   *http.Client
+	// now 返回当前时间；测试可替换得更慢或更快，生产代码使用 time.Now。
+	now func() time.Time
 }
 
 // Open 从 dir 读取已有配置与执行记录。
@@ -96,7 +98,7 @@ func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, client: &http.Client{Timeout: 15 * time.Second}}
+	s := &Store{dir: dir, client: &http.Client{Timeout: 15 * time.Second}, now: time.Now}
 	if err := readJSON(filepath.Join(dir, "settings.json"), &s.settings); err != nil {
 		return nil, err
 	}
@@ -202,7 +204,7 @@ func (s *Store) Apply(ev Event) (Run, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	index := slices.IndexFunc(s.runs, func(r *Run) bool { return r.ID == ev.Run })
-	now := time.Now()
+	now := s.now()
 	run := &Run{ID: ev.Run}
 	if index >= 0 {
 		data, err := json.Marshal(s.runs[index])
@@ -280,7 +282,7 @@ func (s *Store) Apply(ev Event) (Run, error) {
 
 // Install a new snapshot only after it was saved. Readers may then use it without the lock.
 func (s *Store) storeRun(index int, run *Run) (Run, error) {
-	run.UpdatedAt = time.Now()
+	run.UpdatedAt = s.now()
 	run.TimingRecorded = true
 	run.State = deriveState(run)
 	switch {
@@ -341,7 +343,7 @@ func (s *Store) Find(id string) (Run, bool) {
 
 // Alert records the error and delivers it to the configured receiver.
 func (s *Store) Alert(ctx context.Context, run, env, taskID, message string) Alert {
-	a := Alert{At: time.Now(), Message: message, Webhook: "off"}
+	a := Alert{At: s.now(), Message: message, Webhook: "off"}
 	if hook := s.Settings().WebhookURL; hook != "" {
 		event := webhookEvent{Event: "terra-link.error", Run: run, Env: env, TaskID: taskID, Message: message, At: a.At}
 		if err := s.sendWebhook(ctx, hook, event); err != nil {

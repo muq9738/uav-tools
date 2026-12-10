@@ -63,6 +63,12 @@ func TestRunTimingFailureAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Windows 时钟粒度较粗，连续调用可能落在同一刻度；用逐次前进的时钟验证顺序语义。
+	clock := time.Now()
+	store.now = func() time.Time {
+		clock = clock.Add(time.Second)
+		return clock
+	}
 	run := applyTimingEvent(t, store, Event{Run: "r", TaskID: "1", Node: "reconstruct", State: "running"})
 	created := run.CreatedAt
 	run = applyTimingEvent(t, store, Event{Run: "r", Node: "writeback", State: "failed"})
