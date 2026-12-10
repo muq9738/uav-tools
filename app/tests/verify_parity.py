@@ -100,7 +100,9 @@ def verify(package, source, evidence, srs=None, origin=None, geometry='meshopt',
                 for key in ['elapsedSeconds', 'peakResidentBytes', 'memoryThrottled', 'checkpointDir']:
                     left.pop(key, None)
                     right.pop(key, None)
-                assert left == right, '除时间与RSS采样外，报告不一致'
+                if left != right:
+                    diff = {k: {'cli': left.get(k), 'app': right.get(k)} for k in sorted(set(left) | set(right)) if left.get(k) != right.get(k)}
+                    raise AssertionError('除时间与RSS采样外，报告不一致: ' + json.dumps(diff, ensure_ascii=False)[:3000])
                 progressed = any(s['state'] == 'running' and (s['progress']['done'] > 0 or s['progress'].get('stage') == 'rebuild-top') and s['progress']['source'] == 'converter' for s in samples)
                 if direct['elapsedSeconds'] > 1:
                     assert progressed, '转换中没有真实进度'
