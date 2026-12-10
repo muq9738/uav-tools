@@ -17,7 +17,7 @@
 | POST | `/api/jobs/{id}/pause` | 暂停排队任务或请求文件边界暂停 |
 | POST | `/api/jobs/{id}/resume` | 将已暂停任务重新排队，必要时续用检查点 |
 | GET | `/api/jobs/{id}/logs?after=0&limit=200` | 增量日志与下一游标 |
-| GET | `/api/jobs/{id}/events?after=0` | SSE 状态、进度和日志 |
+| GET | `/api/jobs/{id}/events?after=0` | SSE 状态、进度和日志；按序号补发 after 之后仍保留的全部日志，任务结束时发送终态后关闭 |
 | GET | `/api/jobs/{id}/tiles/{path}` | 成功任务的 Cesium 预览资源；支持 Range，限制在输出目录内 |
 | POST | `/api/pick-directory` | 桌面目录选择；无桌面支持 501 |
 | POST | `/api/jobs/{id}/reveal` | 打开输出目录；无桌面支持 501，目录未创建 409 |
@@ -40,45 +40,20 @@
 
 默认数据目录为系统配置目录下的 `uav-tools`。首次升级会迁移旧目录中的任务、日志及检查点。服务证书自动生成并复用；本机建模工作进程自动使用当前服务证书验证 HTTPS，远端服务仍需提供受信任且主机名匹配的证书。
 
-## 智图联动与 DJI Terra 5.0.2
+## Terra Link workflow events
 
-景构在已登录的 Windows 会话中连接 DJI Terra 5.0.2。本机第三方程序可以用任意 HTTP 客户端建工程、导入照片、提交重建和查询状态。景构串行操作 Terra 窗口。任务认领、素材来源、上传和业务回写由接入程序决定。
+Local clients can report execution events and alerts under `/api/terra-link`. Desktop automation and mission polling were retired in v0.6.31. Start reconstruction in DJI Terra directly. Historical execution records remain available.
 
-接口前缀为 `/api/terra-link`。服务只接受回环连接。原生客户端可省略 Origin，浏览器使用同源 Origin。启用 `--token` 时按本文开头的方式鉴权。设置写入和 webhook 测试另需 `X-Jinggou-Settings: 1`。
-
-| 方法 | 路径（相对于前缀） | 用途 |
+| Method | Relative path | Result |
 | --- | --- | --- |
-| GET | 根路径 | 返回设置、四个内置 Terra 节点以及最近 300 条执行记录。每条记录包含自己的有序拓扑。 |
-| GET / PUT | `/settings` | 读取或保存 `{"enabled":true,"webhookUrl":"…"}`。关闭开关后提交返回 409。 |
-| POST | `/terra` | 必填 `name` 和 Windows 本机照片目录绝对路径 `photos`。可选 `client`、`taskId`、`run`。省略 run 时景构分配执行 ID 并跟踪独立任务。 |
-| GET | `/terra?name=…` | 查询同名工程、重建状态、进度、OSGB 元数据是否存在及页面弹窗。 |
-| POST | `/events` | 上报业务节点，或用 `{"run":"…","end":true}` 结束调用方流程。结束事件附带非空 message 表示异常结束。 |
-| POST | `/alerts` | 上报 `{"run":"…","env":"…","taskId":"…","message":"…"}`，记录错误和 webhook 的 sent、failed 或 off 结果。 |
-| POST | `/webhook-test` | 向保存的地址发送测试事件，也可以在请求中指定 webhookUrl。 |
+| GET | / | Settings, workflow topology, and the most recent 300 runs |
+| GET / PUT | /settings | Read or save the webhook URL. The legacy enabled flag always returns false. |
+| GET / POST | /terra | HTTP 410 Gone |
+| POST | /events | Report a business node or end the caller's run. Legacy Terra nodes are read-only. |
+| POST | /alerts | Record a workflow error and optionally deliver it to the configured webhook. |
+| POST | /webhook-test | Send a test notification. |
 
-**独立提交示例**
-
-```json
-{"client":"survey-app","name":"survey-042","photos":"D:\\survey\\photos"}
-```
-
-回执包含 run、missionId、uuid、missionDir、queuePosition 和 reconstruction3d。state 为 queued 表示新工程已入队，为 exists 表示同名工程已存在。调用方可按名称查询后决定是否沿用。景构每 30 秒更新重建节点并在重建失败时通知 webhook。
-
-**带业务节点的执行**
-
-首次向 `/events` 上报时，提供唯一的 run、taskId 和可选的 client、name、env、source、sourceLabel、topology。同一执行的拓扑可原样重报。每个业务节点声明 key、label、phase，可用 only 限定适用的 source。key 以英文字母开头，可包含字母、数字、下划线、点或连字符，最长 64 个字符。以下示例在准备素材与归档之间插入 Terra 的四个固定阶段。
-
-```json
-{"run":"survey-042-attempt-1","taskId":"042","client":"survey-app","node":"prepareInput","state":"succeeded","topology":[{"key":"prepareInput","label":"准备素材","phase":"输入"},{"key":"terraCreate"},{"key":"archive","label":"归档","phase":"交付"}]}
-```
-
-随后在提交重建时带上同一 run。terraCreate、terraImport、terraSubmit、reconstruct 的顺序、标签和状态由景构维护。省略 Terra 引用时，景构会把四个阶段列在拓扑末尾。业务节点可上报 pending、running、succeeded、failed、skipped 或 fallback。无声明的旧记录仍按实际上报的节点显示。接入程序结束且所有在途节点处理完后，景构将执行记为完成，失败节点或异常结束会使执行记为失败。
-
-**Webhook**
-
-接收端使用 HTTP POST 接收 JSON，返回 2xx 表示接收成功。错误事件包含 event（terra-link.error）、at、message，以及有值时的 run、taskId、env。测试使用 terra-link.test。已有飞书或 Lark 自定义机器人地址使用相应的卡片协议和回执，其他地址直接接收通用 JSON。地址留空时仍记录错误。
-
-Terra 提交过程中出错时，景构保留失败阶段、原始提示和工程身份。对于标准单按钮文本提示，景构通过 Terra 确认并检查首页是否就绪。需要选择、输入或执行自定义操作的提示会留给操作员处理。
+Requests require a loopback connection and any configured bearer token. Browser clients must use a same-origin URL. Settings writes and webhook tests also require the X-Jinggou-Settings header with value 1.
 
 ## 任务创建
 

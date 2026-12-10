@@ -109,7 +109,6 @@
           </div>
         </div>
       </div>
-      <div id="banner" class="banner" role="status" aria-live="polite" hidden></div>
     </section>
 
     <section id="view-terra-link" class="view" hidden>
@@ -117,12 +116,8 @@
         <h1>智图联动</h1>
       </header>
       <section class="settings-section" aria-labelledby="terra-link-heading">
-        <h2 id="terra-link-heading">DJI Terra 5.0.2 接口</h2>
+        <h2 id="terra-link-heading">Workflow notifications</h2>
         <div class="settings-panel">
-          <div class="setting-line">
-            <div><label for="terra-link-enabled">由景构操作 Terra</label><p id="terra-link-mode"></p></div>
-            <input type="checkbox" role="switch" class="switch" id="terra-link-enabled" aria-describedby="terra-link-mode" disabled>
-          </div>
           <form class="setting-line" id="terra-link-form">
             <div><label for="terra-link-webhook">报错 webhook</label><p>填写接收地址后，景构会通过 HTTP POST 推送错误通知。</p></div>
             <div class="row link-webhook"><input id="terra-link-webhook" type="url" placeholder="https://example.com/webhook"><button class="secondary" id="terra-link-save" disabled>保存</button><button type="button" class="secondary" id="terra-link-test" disabled>发送测试</button></div>
@@ -185,6 +180,22 @@
     </section>
   </main>
 </div>
+
+<!-- 全局提示：各视图与弹窗共用，支持 popover 时位于顶层。 -->
+<div id="banner" class="banner" role="status" aria-live="polite" popover="manual"></div>
+
+<dialog id="confirm-dialog" class="dialog small" aria-labelledby="confirm-title" aria-describedby="confirm-description">
+  <form method="dialog">
+    <div class="form-content">
+      <h2 id="confirm-title">确认操作？</h2>
+      <p id="confirm-description"></p>
+    </div>
+    <div class="dialog-foot">
+      <button value="cancel" autofocus>返回</button>
+      <button value="confirm" class="cleanup-confirm" id="confirm-accept">确认</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="cleanup-dialog" class="dialog small" aria-labelledby="cleanup-title" aria-describedby="cleanup-description">
   <div class="form-content">
@@ -272,12 +283,6 @@
 
 <dialog id="preview-dialog" class="preview-dialog" aria-label="3D Tiles 模型预览">
   <iframe id="preview-frame" title="Cesium 3D Tiles 模型预览" allowfullscreen></iframe>
-</dialog>
-
-<dialog id="error-dialog" class="dialog small" aria-labelledby="error-title">
-  <div class="dialog-head"><div><h2 id="error-title">提示</h2></div><button class="close" data-close="error-dialog" aria-label="关闭">×</button></div>
-  <p id="error-body" class="error-text"></p>
-  <div class="dialog-foot"><button class="primary" data-close="error-dialog">知道了</button></div>
 </dialog>
 
 <script type="module" src="/app.js"></script>

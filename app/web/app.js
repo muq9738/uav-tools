@@ -23,6 +23,8 @@ const state = {
   sequence: 0,
   level: 'all',
   expanded: false,
+  logPinned: true,
+  logScrollTop: 0,
 }
 
 const $ = selector => document.querySelector(selector)
@@ -35,12 +37,25 @@ function withToken(url) {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(withToken(path), {
-    ...options,
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-  })
+  let response
+  try {
+    response = await fetch(withToken(path), {
+      ...options,
+      headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    })
+  } catch (error) {
+    if (error.name === 'AbortError') throw error
+    throw new Error('无法连接本机服务，请确认景构仍在运行')
+  }
   const text = await response.text()
-  const payload = text ? JSON.parse(text) : {}
+  let payload = {}
+  if (text) {
+    try { payload = JSON.parse(text) }
+    catch {
+      // 代理或崩溃页可能返回 HTML：给出状态码而不是 JSON 解析异常。
+      if (response.ok) throw new Error('服务返回了无法解析的数据')
+    }
+  }
   if (!response.ok) throw new Error(payload.error || `请求失败（${response.status}）`)
   return payload
 }
@@ -156,18 +171,73 @@ function taskName(job) {
     || job.id
 }
 
+// 提示条优先作为 popover 进入顶层，弹窗打开时也不会被遮罩盖住；不支持时退回 hidden。
+const banner = $('#banner')
+const popoverBanner = typeof banner.showPopover === 'function'
+if (!popoverBanner) banner.hidden = true
+
+function hideBanner() {
+  if (popoverBanner) { if (banner.matches(':popover-open')) banner.hidePopover() }
+  else banner.hidden = true
+}
+
 function notify(text, isError = false) {
-  const banner = $('#banner')
   banner.textContent = text
   banner.classList.toggle('error', isError)
-  banner.hidden = false
+  if (popoverBanner) {
+    // 重新打开以排到最新弹窗之上。
+    hideBanner()
+    banner.showPopover()
+  } else {
+    banner.hidden = false
+  }
   clearTimeout(banner.timer)
-  banner.timer = setTimeout(() => { banner.hidden = true }, isError ? 12000 : 5000)
+  banner.timer = setTimeout(hideBanner, isError ? 12000 : 5000)
+}
+
+// 应用内确认框：替代系统 confirm()，桌面 WebView 中标题与样式保持一致。
+function confirmAction({ title, description, accept }) {
+  const dialog = $('#confirm-dialog')
+  $('#confirm-title').textContent = title
+  $('#confirm-description').textContent = description
+  $('#confirm-accept').textContent = accept
+  dialog.returnValue = ''
+  dialog.showModal()
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true })
+  })
 }
 
 // ---------- 任务表格 ----------
 
+// 整表重建前记下焦点所在行与按钮，重建后恢复，避免轮询刷新打断键盘操作。
+function captureTableFocus() {
+  const active = document.activeElement
+  const row = active?.closest?.('#jobs tr')
+  if (!row) return null
+  return { id: row.dataset.id, button: active.matches('button') ? active.textContent : null }
+}
+
+function restoreTableFocus(focus) {
+  if (!focus) return
+  const row = [...$('#jobs').rows].find(item => item.dataset.id === focus.id)
+  if (!row) return
+  const button = focus.button && [...row.querySelectorAll('button')].find(item => item.textContent === focus.button && !item.disabled)
+  ;(button || row).focus({ preventScroll: true })
+}
+
+// 耗时列每秒就地更新，不重建行。
+function updateElapsedCells() {
+  const byId = new Map(state.jobs.map(job => [job.id, job]))
+  for (const row of $('#jobs').rows) {
+    const job = byId.get(row.dataset.id)
+    const cell = row.querySelector('.col-time')
+    if (job && cell) cell.textContent = elapsed(job)
+  }
+}
+
 function renderJobs() {
+  const focus = captureTableFocus()
   const query = state.search.trim().toLowerCase()
   $('#task-count').textContent = String(state.jobs.length)
   const filtered = state.jobs.filter(job => !query
@@ -235,12 +305,20 @@ function renderJobs() {
     opsCell.append(ops)
 
     row.append(nameCell, stateCell, timeCell, pathCell, opsCell)
+    row.tabIndex = 0
+    row.setAttribute('aria-label', `${taskName(job)}，${stateLabel(job.state)}，按回车查看详情`)
     row.addEventListener('click', event => {
       if (event.target.closest('button')) return
       openDetail(job.id)
     })
+    row.addEventListener('keydown', event => {
+      if (event.target !== row || (event.key !== 'Enter' && event.key !== ' ')) return
+      event.preventDefault()
+      openDetail(job.id)
+    })
     return row
   }))
+  restoreTableFocus(focus)
   $('#empty').hidden = filtered.length > 0
   const searching = query.length > 0
   $('#empty-title').textContent = searching ? '没有匹配的任务' : '还没有任务'
@@ -273,7 +351,12 @@ function jobActions(job) {
   }
   if (['queued', 'running', 'pausing', 'paused'].includes(job.state)) {
     buttons.push(linkButton('取消', async () => {
-      if (confirm('取消这个任务？取消后将无法继续。')) await changeJob(job, 'cancel')
+      const confirmed = await confirmAction({
+        title: '取消这个任务？',
+        description: `「${taskName(job)}」取消后将无法继续，需要重新创建任务。`,
+        accept: '取消任务',
+      })
+      if (confirmed) await changeJob(job, 'cancel')
     }, 'danger'))
   }
   for (const button of buttons) button.disabled = state.pending.has(job.id)
@@ -373,6 +456,8 @@ $('#photo-form').onsubmit = async event => {
 }
 
 function openNewJob() {
+  // 每次新建都重新按输入推导输出，避免沿用上次的输出目录覆盖已有成果。
+  delete $('#output').dataset.touched
   $('#form-message').textContent = ''
   $('#new-job-dialog').showModal()
   $('#input').focus()
@@ -383,8 +468,9 @@ $('#add').addEventListener('click', () => tools[state.view]?.open())
 // 输入目录确定后自动给出输出目录，减少填写。
 $('#input').addEventListener('change', () => {
   const input = $('#input').value.trim().replace(/[\\/]+$/, '')
-  if (!input || $('#output').dataset.touched === '1') return
-  if (!$('#output').value.trim()) $('#output').value = `${input}-3dtiles`
+  if (!input) return
+  if ($('#output').dataset.touched === '1' && $('#output').value.trim()) return
+  $('#output').value = `${input}-3dtiles`
 })
 $('#output').addEventListener('input', () => { $('#output').dataset.touched = '1' })
 
@@ -433,6 +519,7 @@ for (const button of document.querySelectorAll('.pick')) {
       const result = await api('/api/pick-directory', { method: 'POST', body: '{}' })
       if (result.path) {
         target.value = result.path
+        target.dataset.touched = '1'
         target.dispatchEvent(new Event('change'))
       }
     } catch (error) {
@@ -459,6 +546,7 @@ function openDetail(id, view = 'job') {
   state.sequence = 0
   state.level = 'all'
   state.expanded = false
+  state.logPinned = true
   const job = state.jobs.find(item => item.id === id)
   $('#detail-dialog').showModal()
   if (job) renderDetail(job)
@@ -645,6 +733,11 @@ function logSection(job) {
   log.id = 'log'
   log.className = `log${state.expanded ? ' expanded' : ''}`
   log.tabIndex = 0
+  // 用户向上翻看时不再强制滚到底部；回到底部后恢复跟随。
+  log.addEventListener('scroll', () => {
+    state.logPinned = log.scrollHeight - log.scrollTop - log.clientHeight < 24
+    state.logScrollTop = log.scrollTop
+  })
   section.append(log)
   return section
 }
@@ -679,7 +772,7 @@ function renderLog() {
     row.append(time, document.createTextNode(line.text + '\n'))
     log.append(row)
   }
-  log.scrollTop = log.scrollHeight
+  log.scrollTop = state.logPinned ? log.scrollHeight : state.logScrollTop
 }
 
 function pushLine(line) {
@@ -718,17 +811,25 @@ function startStreaming(path) {
 }
 
 function startPolling(path) {
+  let failures = 0
   state.fallbackTimer = setInterval(async () => {
     try {
       const result = await api(`${path}/logs?after=${state.sequence}&limit=500`)
       for (const line of result.lines) pushLine(line)
       const job = await api(path)
       applyJob(job)
+      failures = 0
       if (['succeeded', 'failed', 'canceled'].includes(job.state)) {
         stopStreaming()
         refreshJobs()
       }
-    } catch { stopStreaming() }
+    } catch {
+      // 偶发失败（如服务重启）继续重试，连续失败后再停止并提示。
+      if (++failures >= 5) {
+        stopStreaming()
+        notify('日志刷新中断，重新打开详情可恢复', true)
+      }
+    }
   }, 1200)
 }
 
@@ -985,11 +1086,13 @@ async function bootstrap() {
     return
   }
   await showView(state.view)
-  // 本机服务开销可忽略：始终轮询，保证外部提交的任务也能及时出现。
-  setInterval(refreshJobs, 4000)
+  // 本机服务开销可忽略：可见时始终轮询，保证外部提交的任务也能及时出现；
+  // 窗口隐藏时暂停，重新可见时立即刷新一次。
+  setInterval(() => { if (!document.hidden) refreshJobs() }, 4000)
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshJobs() })
   setInterval(() => {
-    // 耗时列每秒刷新，不额外请求。
-    if (state.jobs.some(job => ['running', 'pausing'].includes(job.state))) renderJobs()
+    // 耗时列每秒就地刷新，不额外请求、不重建表格。
+    if (!document.hidden && state.jobs.some(job => ['running', 'pausing'].includes(job.state))) updateElapsedCells()
   }, 1000)
 }
 

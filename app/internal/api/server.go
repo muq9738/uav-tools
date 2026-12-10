@@ -6,6 +6,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,12 +19,10 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/muq9738/uav-tools/app/internal/jobs"
 	"github.com/muq9738/uav-tools/app/internal/runner"
-	"github.com/muq9738/uav-tools/app/internal/terra"
 	"github.com/muq9738/uav-tools/app/internal/terralink"
 )
 
@@ -65,16 +64,15 @@ type runnerFeatures interface {
 
 // Server 提供 HTTP 接口与静态页面。
 type Server struct {
-	options  Options
-	started  time.Time
-	terraMu  sync.Mutex
-	watching sync.Map // executions with an active Terra poller
-	link     *terralink.Store
-	// lookup 与 watchInterval 用于跟踪 Terra 三维重建，测试中可替换。
-	submitTerra   func(context.Context, string, string) (*terra.Receipt, error)
-	lookup        func(context.Context, string) (*terra.Status, error)
-	watchInterval time.Duration
+	options Options
+	started time.Time
+	link    *terralink.Store
+	// eventResync 是事件流用快照校正丢弃通知的周期，测试中可缩短。
+	eventResync time.Duration
 }
+
+// eventReplayPage 是事件流每次从管理器读取的日志行数上限。
+const eventReplayPage = 5000
 
 // New 构建 Server。
 func New(options Options) (*Server, error) {
@@ -84,16 +82,13 @@ func New(options Options) (*Server, error) {
 	if options.Version == "" {
 		options.Version = "0.1.0"
 	}
-	s := &Server{options: options, started: time.Now(), submitTerra: terra.Submit, lookup: terra.Lookup, watchInterval: 30 * time.Second}
+	s := &Server{options: options, started: time.Now()}
 	if options.DataDir != "" {
 		link, err := terralink.Open(filepath.Join(options.DataDir, "terra-link"))
 		if err != nil {
 			return nil, fmt.Errorf("api: 读取智图联动数据失败: %w", err)
 		}
 		s.link = link
-		for run, name := range link.Watching() {
-			s.startWatching(run, name)
-		}
 	}
 	return s, nil
 }
@@ -183,7 +178,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			if presented == "" {
 				presented = r.URL.Query().Get("token")
 			}
-			if presented != s.options.Token {
+			if subtle.ConstantTimeCompare([]byte(presented), []byte(s.options.Token)) != 1 {
 				writeError(w, http.StatusUnauthorized, "缺少或错误的访问令牌")
 				return
 			}
@@ -499,17 +494,29 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return true
 	}
-	lines, _, err := s.options.Manager.Logs(id, after, 5000)
-	if err != nil {
-		return
-	}
 	lastLine := after
-	for i := range lines {
-		line := lines[i]
-		if !send("log", jobs.Notification{Kind: "log", Sequence: line.Seq, Job: job, Line: &line}) {
-			return
+	// backfill 补发 lastLine 之后仍在内存中的全部日志：初始回放可能超过单页上限，
+	// 订阅者落后时管理器也会丢弃通知，按序号补齐后客户端不会缺行。
+	backfill := func() bool {
+		for {
+			lines, _, err := s.options.Manager.Logs(id, lastLine, eventReplayPage)
+			if err != nil {
+				return false
+			}
+			for i := range lines {
+				line := lines[i]
+				if !send("log", jobs.Notification{Kind: "log", Sequence: line.Seq, Job: job, Line: &line}) {
+					return false
+				}
+				lastLine = line.Seq
+			}
+			if len(lines) < eventReplayPage {
+				return true
+			}
 		}
-		lastLine = line.Seq
+	}
+	if !backfill() {
+		return
 	}
 	if !send("state", jobs.Notification{Kind: "state", Sequence: job.Sequence, Job: job}) {
 		return
@@ -517,17 +524,44 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if job.State.Terminal() {
 		return
 	}
-	heartbeat := time.NewTicker(15 * time.Second)
-	defer heartbeat.Stop()
+	// resync 用任务快照校正被丢弃的状态通知，保证终态一定送达并结束事件流。
+	resync := func() (bool, bool) {
+		current, err := s.options.Manager.Get(id)
+		if err != nil || !backfill() {
+			return false, true
+		}
+		if current.State == job.State {
+			return true, false
+		}
+		job = current
+		if !send("state", jobs.Notification{Kind: "state", Sequence: current.Sequence, Job: current}) {
+			return false, true
+		}
+		return true, current.State.Terminal()
+	}
+	interval := s.eventResync
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	lastWrite := time.Now()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-heartbeat.C:
-			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
+		case <-ticker.C:
+			ok, done := resync()
+			if !ok || done {
 				return
 			}
-			flusher.Flush()
+			if time.Since(lastWrite) >= 15*time.Second {
+				if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
+					return
+				}
+				flusher.Flush()
+				lastWrite = time.Now()
+			}
 		case notification := <-channel:
 			// 初始回放期间缓冲的旧状态不应覆盖较新的快照；日志单独按行去重。
 			if notification.Kind == "state" && notification.Sequence <= job.Sequence {
@@ -540,11 +574,20 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				if notification.Line.Seq <= lastLine {
 					continue
 				}
+				if notification.Line.Seq > lastLine+1 {
+					// 中间有行被丢弃：从管理器补齐（含本行）。
+					if !backfill() {
+						return
+					}
+					lastWrite = time.Now()
+					continue
+				}
 				lastLine = notification.Line.Seq
 			}
 			if !send(notification.Kind, notification) {
 				return
 			}
+			lastWrite = time.Now()
 			if notification.Kind == "state" {
 				job = notification.Job
 			}

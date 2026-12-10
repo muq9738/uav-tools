@@ -1,5 +1,21 @@
 # 更新日志
 
+## 0.6.31
+
+- Retire automatic DJI Terra control on Windows. Use DJI Terra directly to start reconstruction. Terra Link continues to record workflow events, run durations, and webhook alerts.
+
+- Deliver every log line and the final state in job event streams: replay beyond the first 5,000 lines and recover notifications dropped for slow clients.
+- Keep conversions from hanging when the native converter writes an oversized line, and release job log files once a job ends.
+- Show notifications on every page and above open dialogs, confirm cancellation in an in-app dialog, and explain unreachable or non-JSON service errors.
+- Keep keyboard focus and log scroll position while the job list and log refresh; open job details from the keyboard and pause background polling while the window is hidden.
+- Derive the output folder from each new input so a remembered output folder is not reused by accident.
+
+## 0.6.30
+
+- Show elapsed time for each Terra Link run and preserve its final duration across restarts and late status reports.
+- Verify the photo batch and mission identity before reusing a Terra project. Recover interrupted imports under a new project name and return the actual mission name and directory to the client.
+- Keep tracking an accepted reconstruction when navigation back to the home page fails. Ignore late status updates from a mission that the run no longer follows.
+
 ## 0.6.29
 
 - Open the local DJI Terra 5.0.2 interface to third-party clients. Track standalone submissions and display each client’s declared workflow alongside the four Terra stages.

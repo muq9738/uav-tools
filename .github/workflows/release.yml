@@ -39,8 +39,8 @@ jobs:
           test "$GITHUB_REF_NAME" = "v$version"
       - name: Test distribution contracts
         run: python -m unittest discover -s app/tests -p 'test_*.py' -v
-      - name: Test Terra submission recovery
-        run: node --test app/tests/terra_bridge.test.cjs
+      - name: Test workflow timing
+        run: node --test app/tests/terra_link_timing.test.cjs
       - name: Restore SDK cache
         id: sdk
         uses: actions/cache/restore@v4
@@ -143,4 +143,6 @@ jobs:
             grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"
             gh release create "$tag" --verify-tag --draft --title "$tag" --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
-          gh release upload "$tag" release-assets/* --clobber
+          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release upload "$tag" release-assets/* --clobber
+          fi

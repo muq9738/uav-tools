@@ -486,6 +486,8 @@ func (c *collector) scanStdout(reader io.Reader) {
 	}
 	if err := scanner.Err(); err != nil {
 		c.err = fmt.Errorf("读取 native 事件失败：%w", err)
+		// 继续排空管道：否则 native 写满管道后阻塞，任务永远等不到退出。
+		io.Copy(io.Discard, reader)
 	}
 }
 
@@ -512,5 +514,6 @@ func (c *collector) scanStderr(reader io.Reader) {
 	}
 	if err := scanner.Err(); err != nil {
 		c.sink.Log("warn", "读取 native 日志失败："+err.Error())
+		io.Copy(io.Discard, reader)
 	}
 }

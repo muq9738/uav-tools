@@ -300,6 +300,44 @@ func TestQueuedJobCanBeCanceled(t *testing.T) {
 	}
 }
 
+func TestTerminalJobsReleaseLogFiles(t *testing.T) {
+	input := newInput(t)
+	runner := &fakeRunner{release: make(chan struct{})}
+	manager, err := New(Config{DataDir: t.TempDir(), Runner: runner, MaxParallel: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	first, _ := manager.Submit(Spec{Input: input, Output: filepath.Join(t.TempDir(), "a")})
+	waitFor(t, manager, first.ID, StateRunning)
+	second, _ := manager.Submit(Spec{Input: input, Output: filepath.Join(t.TempDir(), "b")})
+	waitFor(t, manager, second.ID, StateQueued)
+	if err := manager.Cancel(second.ID); err != nil {
+		t.Fatal(err)
+	}
+	close(runner.release)
+	waitFor(t, manager, first.ID, StateSucceeded)
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	for _, id := range []string{first.ID, second.ID} {
+		if manager.records[id].log != nil {
+			t.Fatalf("任务 %s 结束后仍占用日志文件", id)
+		}
+	}
+	// 终态后的补充日志仍能写入并持久化。
+	line := manager.appendLocked(manager.records[first.ID], "info", "补充日志")
+	log := manager.records[first.ID].log
+	if log == nil {
+		t.Fatal("终态后写日志应重新打开文件")
+	}
+	log.Close()
+	manager.records[first.ID].log = nil
+	persisted, err := readLogFile(filepath.Join(manager.cfg.DataDir, "logs", first.ID+".log"))
+	if err != nil || len(persisted) == 0 || persisted[len(persisted)-1].Seq != line.Seq {
+		t.Fatalf("补充日志未持久化：%v %+v", err, persisted)
+	}
+}
+
 func TestFailureReasonIsRecordedInLogs(t *testing.T) {
 	reason := "第 2/3 张「损坏.jpg」解析照片元数据失败：JPEG 文件头无效"
 	manager, err := New(Config{Runner: &fakeRunner{fail: errors.New(reason)}})

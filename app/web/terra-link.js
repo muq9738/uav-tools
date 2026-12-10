@@ -6,12 +6,30 @@ const STATE_TEXT = {
 const RUN_TEXT = { running: '进行中', succeeded: '已完成', failed: '失败' }
 const host = value => { try { return new URL(value).hostname } catch { return value } }
 
+export function formatRunDuration(run, now = Date.now()) {
+  if (run.createdAt === '0001-01-01T00:00:00Z') return '未知'
+  const start = run.createdAt ? Date.parse(run.createdAt) : NaN
+  const end = run.state === 'running' ? now : run.finishedAt ? Date.parse(run.finishedAt) : NaN
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return '未知'
+  let seconds = Math.floor((end - start) / 1000)
+  const parts = []
+  for (const [size, unit] of [[86400, '天'], [3600, '小时'], [60, '分钟'], [1, '秒']]) {
+    const value = Math.floor(seconds / size)
+    if (value || (size === 1 && !parts.length)) parts.push(`${value}${unit}`)
+    seconds %= size
+  }
+  return parts.join(' ')
+}
+
 export function setupTerraLink({ api }) {
   const $ = id => document.getElementById(id)
   const settingsHeaders = { 'X-Jinggou-Settings': '1' }
   let data = null
   let busy = false
   let timer = null
+  let durationTimer = null
+  let visible = false
+  const durations = new Map()
 
   let sayTimer = null
   const say = (text, kind = '') => {
@@ -28,7 +46,7 @@ export function setupTerraLink({ api }) {
     try {
       const next = { ...data.settings, ...patch }
       data.settings = await api('/api/terra-link/settings', { method: 'PUT', headers: settingsHeaders, body: JSON.stringify(next) })
-      say(patch.enabled === undefined ? 'webhook 已保存' : (data.settings.enabled ? '已开启 Terra 提交接口' : '已关闭 Terra 提交接口'), 'done')
+      say('webhook 已保存', 'done')
     } catch (error) {
       say(error.message, 'error')
     } finally {
@@ -38,26 +56,17 @@ export function setupTerraLink({ api }) {
   }
 
   function lock() {
-    for (const id of ['terra-link-enabled', 'terra-link-save', 'terra-link-test']) $(id).disabled = busy || !data
+    for (const id of ['terra-link-save', 'terra-link-test']) $(id).disabled = busy || !data
   }
 
   function renderSettings() {
     lock()
     if (!data) return
-    $('terra-link-enabled').checked = data.settings.enabled
-    $('terra-link-mode').textContent = data.settings.enabled
-      ? '已开启。本机程序可通过 HTTP 接口创建工程、导入照片并提交重建。'
-      : '开启后，本机程序可通过景构向已登录的 DJI Terra 提交重建。'
     if (document.activeElement !== $('terra-link-webhook') && !$('terra-link-webhook').dataset.dirty) {
       $('terra-link-webhook').value = data.settings.webhookUrl || ''
     }
   }
 
-  $('terra-link-enabled').addEventListener('change', event => {
-    const enabled = event.target.checked
-    event.target.checked = data.settings.enabled
-    save({ enabled })
-  })
   $('terra-link-webhook').addEventListener('input', event => { event.target.dataset.dirty = '1' })
   $('terra-link-form').addEventListener('submit', async event => {
     event.preventDefault()
@@ -129,6 +138,11 @@ export function setupTerraLink({ api }) {
     return wrap
   }
 
+  function updateDurations() {
+    const now = Date.now()
+    for (const [node, run] of durations) node.textContent = '已用 ' + formatRunDuration(run, now)
+  }
+
   function renderRuns() {
     const list = $('terra-link-runs')
     if (!data) return
@@ -136,13 +150,20 @@ export function setupTerraLink({ api }) {
     const allRuns = data.runs ?? []
     const runs = allRuns.filter(run => !query || [run.taskId, run.name, run.env, run.client].some(v => (v || '').toLowerCase().includes(query))).slice(0, 50)
     $('terra-link-count').textContent = String(allRuns.length)
+    durations.clear()
     list.replaceChildren(...runs.map(run => {
       const card = el('article', 'link-run')
       const head = el('header', 'link-run-head')
       const title = el('div', 'link-run-title')
       title.append(el('strong', '', run.name || run.taskId), el('span', 'sub', [`任务 ${run.taskId}`, run.client, host(run.env), run.sourceLabel || run.source].filter(Boolean).join(' · ')))
       const badge = el('span', `badge ${run.state}`, RUN_TEXT[run.state] || run.state)
-      head.append(title, badge, el('span', 'time', '更新于 ' + time(run.updatedAt)))
+      const meta = el('div', 'link-run-meta')
+      const duration = el('span', 'link-run-duration')
+      duration.title = '从首次创建到整体结束；进行中的任务持续累计'
+      if (run.state === 'running') durations.set(duration, run)
+      else duration.textContent = '总耗时 ' + formatRunDuration(run)
+      meta.append(duration, el('span', 'time', '更新于 ' + time(run.updatedAt)))
+      head.append(title, badge, meta)
       card.append(head, topology(run))
       if (run.endError) card.append(el('p', 'link-end-error', '执行异常结束：' + run.endError))
       if (run.alerts?.length) {
@@ -155,8 +176,9 @@ export function setupTerraLink({ api }) {
       }
       return card
     }))
+    updateDurations()
     $('terra-link-empty').hidden = runs.length > 0
-    $('terra-link-empty').textContent = query ? '没有匹配的任务' : data.settings.enabled ? '接入程序提交任务后会显示在这里' : '开启智图联动后可提交重建任务'
+    $('terra-link-empty').textContent = query ? '没有匹配的任务' : '接入程序上报任务后会显示在这里'
   }
 
   async function refresh() {
@@ -171,13 +193,19 @@ export function setupTerraLink({ api }) {
 
   return {
     async show() {
+      visible = true
       await refresh()
+      if (!visible) return
       clearInterval(timer)
+      clearInterval(durationTimer)
       timer = setInterval(refresh, 4000)
+      durationTimer = setInterval(updateDurations, 1000)
     },
     hide() {
+      visible = false
       clearInterval(timer)
-      timer = null
+      clearInterval(durationTimer)
+      timer = durationTimer = null
     },
   }
 }

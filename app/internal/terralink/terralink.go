@@ -43,21 +43,23 @@ type Alert struct {
 
 // Run stores one execution. The caller supplies its workflow and Jinggou records Terra stages.
 type Run struct {
-	ID          string                `json:"id"`
-	TaskID      string                `json:"taskId"`
-	Env         string                `json:"env"`
-	Name        string                `json:"name"`
-	Client      string                `json:"client,omitempty"`
-	SourceLabel string                `json:"sourceLabel,omitempty"`
-	Topology    []NodeDef             `json:"topology,omitempty"`
-	Source      string                `json:"source,omitempty"`
-	State       string                `json:"state"`
-	EndedAt     *time.Time            `json:"endedAt,omitempty"`
-	EndError    string                `json:"endError,omitempty"`
-	CreatedAt   time.Time             `json:"createdAt"`
-	UpdatedAt   time.Time             `json:"updatedAt"`
-	Nodes       map[string]*NodeState `json:"nodes"`
-	Alerts      []Alert               `json:"alerts,omitempty"`
+	ID             string                `json:"id"`
+	TaskID         string                `json:"taskId"`
+	Env            string                `json:"env"`
+	Name           string                `json:"name"`
+	Client         string                `json:"client,omitempty"`
+	SourceLabel    string                `json:"sourceLabel,omitempty"`
+	Topology       []NodeDef             `json:"topology,omitempty"`
+	Source         string                `json:"source,omitempty"`
+	State          string                `json:"state"`
+	EndedAt        *time.Time            `json:"endedAt,omitempty"`
+	FinishedAt     *time.Time            `json:"finishedAt,omitempty"`     // 整体终态时间；EndedAt 仅表示调用方结束。
+	TimingRecorded bool                  `json:"timingRecorded,omitempty"` // 已处理计时，防止重复上报为历史未知值补出时间。
+	EndError       string                `json:"endError,omitempty"`
+	CreatedAt      time.Time             `json:"createdAt"`
+	UpdatedAt      time.Time             `json:"updatedAt"`
+	Nodes          map[string]*NodeState `json:"nodes"`
+	Alerts         []Alert               `json:"alerts,omitempty"`
 }
 
 // Event 更新本次执行的节点。End 为 true 表示调用方已结束本次执行。
@@ -98,8 +100,17 @@ func Open(dir string) (*Store, error) {
 	if err := readJSON(filepath.Join(dir, "settings.json"), &s.settings); err != nil {
 		return nil, err
 	}
+	s.settings.Enabled = false // Legacy submission capability is permanently retired.
 	if err := readJSON(filepath.Join(dir, "runs.json"), &s.runs); err != nil {
 		return nil, err
+	}
+	for _, run := range s.runs {
+		if !run.TimingRecorded {
+			if run.FinishedAt == nil {
+				run.FinishedAt = inferFinishedAt(run)
+			}
+			run.TimingRecorded = true
+		}
 	}
 	return s, nil
 }
@@ -136,6 +147,7 @@ func (s *Store) Settings() Settings {
 
 // SetSettings 校验并保存配置；webhook 为空表示不发送报错通知。
 func (s *Store) SetSettings(v Settings) error {
+	v.Enabled = false
 	v.WebhookURL = strings.TrimSpace(v.WebhookURL)
 	if v.WebhookURL != "" {
 		u, err := url.Parse(v.WebhookURL)
@@ -173,21 +185,6 @@ func (s *Store) Runs() []Run {
 	return out
 }
 
-// Watching 返回三维重建仍在进行的执行记录及其 Terra 工程名，供景构重启后继续跟踪。
-func (s *Store) Watching() map[string]string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := map[string]string{}
-	for _, r := range s.runs {
-		if n := r.Nodes["reconstruct"]; n != nil && n.State == "running" {
-			if name, ok := n.Detail["name"].(string); ok && name != "" {
-				out[r.ID] = name
-			}
-		}
-	}
-	return out
-}
-
 // Apply 写入一个节点状态，必要时新建执行记录，并重新推导整体状态。
 func (s *Store) Apply(ev Event) (Run, error) {
 	ev.Run = strings.TrimSpace(ev.Run)
@@ -206,7 +203,7 @@ func (s *Store) Apply(ev Event) (Run, error) {
 	defer s.mu.Unlock()
 	index := slices.IndexFunc(s.runs, func(r *Run) bool { return r.ID == ev.Run })
 	now := time.Now()
-	run := &Run{ID: ev.Run, CreatedAt: now, Nodes: map[string]*NodeState{}}
+	run := &Run{ID: ev.Run}
 	if index >= 0 {
 		data, err := json.Marshal(s.runs[index])
 		if err != nil {
@@ -217,6 +214,11 @@ func (s *Store) Apply(ev Event) (Run, error) {
 		}
 	} else if strings.TrimSpace(ev.TaskID) == "" {
 		return Run{}, errors.New("新执行记录需要 taskId")
+	} else {
+		run.CreatedAt = now
+	}
+	if run.Nodes == nil {
+		run.Nodes = map[string]*NodeState{}
 	}
 	ev.Client, ev.TaskID = strings.TrimSpace(ev.Client), strings.TrimSpace(ev.TaskID)
 	if (run.Client != "" && ev.Client != "" && run.Client != ev.Client) || (run.TaskID != "" && ev.TaskID != "" && run.TaskID != ev.TaskID) {
@@ -279,7 +281,14 @@ func (s *Store) Apply(ev Event) (Run, error) {
 // Install a new snapshot only after it was saved. Readers may then use it without the lock.
 func (s *Store) storeRun(index int, run *Run) (Run, error) {
 	run.UpdatedAt = time.Now()
+	run.TimingRecorded = true
 	run.State = deriveState(run)
+	switch {
+	case run.State == "running":
+		run.FinishedAt = nil
+	case index < 0 || deriveState(s.runs[index]) != run.State:
+		run.FinishedAt = &run.UpdatedAt
+	}
 	next := slices.Clone(s.runs)
 	if index >= 0 {
 		next[index] = run

@@ -881,8 +881,14 @@ func (m *Manager) notifyLocked(rec *record, kind string, line *Line) {
 		select {
 		case ch <- Notification{Kind: kind, Sequence: rec.seq, Job: rec.job, Line: line}:
 		default:
-			// 订阅者落后时丢弃，客户端可凭 Sequence 重新查询日志。
+			// 订阅者落后时丢弃，事件流按日志序号与任务快照补发。
 		}
+	}
+	// 终态之后通常不再写日志：及时释放句柄，避免历史任务长期占用文件（Windows 上会阻止删除）。
+	// 若之后仍有日志写入，persistLineLocked 会按需重新打开。
+	if kind == "state" && rec.job.State.Terminal() && rec.log != nil {
+		rec.log.Close()
+		rec.log = nil
 	}
 }
 

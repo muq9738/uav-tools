@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/muq9738/uav-tools/app/internal/jobs"
 )
@@ -155,5 +156,31 @@ func TestConvertReportsFailureDetail(t *testing.T) {
 	_, err := (&Exec{Binary: writeScript(t, capabilityScript+"echo '缺失 OSGB 分页引用' >&2\nexit 3\n")}).Convert(context.Background(), jobs.Spec{Input: input, Output: output}, jobs.Control{}, &recorder{})
 	if err == nil || !strings.Contains(err.Error(), "退出码 3") || !strings.Contains(err.Error(), "缺失 OSGB") {
 		t.Fatal(err)
+	}
+}
+
+func TestConvertDrainsOversizedNativeOutput(t *testing.T) {
+	input, output := prepareDirs(t)
+	// 9 MiB 的单行超过事件扫描上限；随后再写 1 MiB，旧实现会因管道无人读取而永久阻塞。
+	script := capabilityScript + `head -c 9437184 /dev/zero | tr '\0' 'x'
+echo
+head -c 1048576 /dev/zero | tr '\0' 'y'
+echo
+exit 0
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := (&Exec{Binary: writeScript(t, script)}).Convert(ctx, jobs.Spec{Input: input, Output: output}, jobs.Control{}, &recorder{})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "读取 native 事件失败") {
+			t.Fatalf("超长输出应以协议错误结束：%v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("超长输出导致转换挂起")
 	}
 }

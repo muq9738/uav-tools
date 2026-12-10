@@ -257,6 +257,7 @@ th {
 td { height: 74px; padding: 13px 20px; border-top: 1px solid #edf0ee; vertical-align: middle; }
 tbody tr { cursor: pointer; transition: background-color .12s; }
 tbody tr:hover { background: #fafbfc; }
+tbody tr:focus-visible { outline-offset: -2px; background: #fafbfc; }
 .col-name { width: 23%; }
 .col-state { width: 23%; }
 .col-time { width: 100px; }
@@ -313,6 +314,8 @@ td.ops { padding-right: 12px; padding-left: 6px; }
   font-size: 12px;
 }
 .banner.error { border-color: #efcfca; background: #fff5f3; color: var(--danger); }
+/* popover 默认居中铺满：还原为右下角提示条。 */
+.banner[popover] { inset: auto 28px 26px auto; margin: 0; overflow: visible; }
 
 /* 全屏 Cesium 预览复用当前系统 WebView，不启动第二个浏览器进程。 */
 .preview-dialog {
@@ -472,8 +475,8 @@ select:disabled, input:disabled { background-color: #f1f3f2; color: #99a29d; }
 #retention-days { flex: none; width: auto; min-width: 6em; }
 button.cleanup-action { flex: none; color: #9e4039; border-color: #e4c7c3; }
 button.cleanup-action:hover:not(:disabled) { background: #fff4f2; border-color: #ca8e87; }
-#cleanup-dialog h2 { margin: 0 0 8px; font-size: 19px; }
-#cleanup-description { margin: 0; color: #58655e; line-height: 1.7; }
+#cleanup-dialog h2, #confirm-dialog h2 { margin: 0 0 8px; font-size: 19px; }
+#cleanup-description, #confirm-description { margin: 0; color: #58655e; line-height: 1.7; }
 button.cleanup-confirm { background: #aa443d; border-color: #aa443d; color: #fff; }
 button.cleanup-confirm:hover:not(:disabled) { background: #91382f; border-color: #91382f; }
 #cleanup-status, #cert-status, #terra-link-status { margin: 0; padding: 11px 20px; border-top: 1px solid var(--line); background: #f7f9f8; color: #495950; overflow-wrap: anywhere; }
@@ -506,10 +509,12 @@ button.cleanup-confirm:hover:not(:disabled) { background: #91382f; border-color:
 .link-runs { display: grid; gap: 12px; }
 .link-empty { margin: 0; padding: 28px 20px; border: 1px dashed var(--line); border-radius: 12px; color: var(--muted); text-align: center; }
 .link-run { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); overflow: hidden; }
-.link-run-head { display: flex; align-items: center; gap: 12px; padding: 13px 18px; border-bottom: 1px solid #edf0ee; }
+.link-run-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 13px 18px; border-bottom: 1px solid #edf0ee; }
 .link-run-title { display: flex; flex-direction: column; min-width: 0; margin-right: auto; }
 .link-run-title strong { font-size: 14px; overflow-wrap: anywhere; }
 .link-run-title .sub, .link-run-head .time { color: var(--muted); font-size: 12px; }
+.link-run-meta { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; margin-left: auto; }
+.link-run-duration { font-size: 12px; font-variant-numeric: tabular-nums; }
 .topology { display: flex; align-items: stretch; gap: 0; padding: 14px 18px; overflow-x: auto; }
 .topology-phase { display: flex; flex: 1 0 150px; flex-direction: column; gap: 6px; }
 .topology-phase-name { color: var(--muted); font-size: 11px; letter-spacing: .04em; }

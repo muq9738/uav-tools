@@ -1,16 +1,12 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/muq9738/uav-tools/app/internal/jobs"
-	"github.com/muq9738/uav-tools/app/internal/terra"
 	"github.com/muq9738/uav-tools/app/internal/terralink"
 )
 
@@ -64,12 +60,15 @@ func TestTerraLinkRoutes(t *testing.T) {
 	if status, _ := do("GET", "", "", map[string]string{"Origin": "http://evil.example"}); status != http.StatusForbidden {
 		t.Fatalf("foreign origin accepted: %d", status)
 	}
-	if status, _ := do("POST", "/terra", `{"name":"a","photos":"/tmp"}`, nil); status != http.StatusConflict {
+	if status, _ := do("POST", "/terra", `{"name":"a","photos":"/tmp"}`, nil); status != http.StatusGone {
 		t.Fatalf("terra submit while disabled: %d", status)
 	}
 	status, s := do("PUT", "/settings", `{"enabled":true,"webhookUrl":""}`, map[string]string{"X-Jinggou-Settings": "1"})
-	if status != 200 || s["enabled"] != true {
+	if status != 200 || s["enabled"] != false {
 		t.Fatalf("enable: %d %v", status, s)
+	}
+	if status, _ := do("GET", "/terra?name=a", "", nil); status != http.StatusGone {
+		t.Fatalf("legacy lookup: %d", status)
 	}
 	status, run := do("POST", "/events", `{"run":"c1","taskId":"2798","env":"aicadprod","name":"17_2798","node":"claim","state":"succeeded"}`, nil)
 	if status != 200 || run["state"] != "running" {
@@ -84,84 +83,7 @@ func TestTerraLinkRoutes(t *testing.T) {
 	}
 	status, all := do("GET", "", "", nil)
 	runs, _ := all["runs"].([]any)
-	if status != 200 || len(runs) != 1 || len(all["nodes"].([]any)) != len(terralink.Nodes) || all["settings"].(map[string]any)["enabled"] != true {
+	if status != 200 || len(runs) != 1 || len(all["nodes"].([]any)) != len(terralink.Nodes) || all["settings"].(map[string]any)["enabled"] != false {
 		t.Fatalf("overview: %d %v", status, all)
 	}
-}
-
-func TestWatchReconstruction(t *testing.T) {
-	var got map[string]any
-	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&got)
-		w.Write([]byte(`{"code":0}`))
-	}))
-	defer hook.Close()
-	server, err := New(Options{Manager: mustManager(t), DataDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	server.watchInterval = time.Millisecond
-	_ = server.link.SetSettings(terralink.Settings{Enabled: true, WebhookURL: hook.URL})
-	steps := map[string][]string{"ok": {"running", "running", "ok"}, "bad": {"running", "fail"}}
-	calls := map[string]int{}
-	server.lookup = func(_ context.Context, name string) (*terra.Status, error) {
-		seq := steps[name]
-		st := seq[min(calls[name], len(seq)-1)]
-		calls[name]++
-		m := terra.Mission{Name: name}
-		m.Reconstruction3D.Status, m.Reconstruction3D.Progress = st, float64(calls[name]*30)
-		return &terra.Status{Exists: true, Missions: []terra.Mission{m}}, nil
-	}
-	for _, run := range []string{"ok", "bad"} {
-		_, _ = server.link.Apply(terralink.Event{Run: run, TaskID: "2798", Env: "https://env", Node: "claim", State: "succeeded"})
-		server.watchReconstruction(run, run)
-	}
-	runs := map[string]terralink.Run{}
-	for _, r := range server.link.Runs() {
-		runs[r.ID] = r
-	}
-	if n := runs["ok"].Nodes["reconstruct"]; n.State != "succeeded" || len(runs["ok"].Alerts) != 0 {
-		t.Fatalf("ok: %+v %+v", n, runs["ok"].Alerts)
-	}
-	if n := runs["bad"].Nodes["reconstruct"]; n.State != "failed" || runs["bad"].State != "failed" || len(runs["bad"].Alerts) != 1 || runs["bad"].Alerts[0].Webhook != "sent" {
-		t.Fatalf("bad: %+v %+v", n, runs["bad"].Alerts)
-	}
-	if got["message"] != "Terra 三维重建失败（任务名称：bad）" || got["taskId"] != "2798" || got["event"] != "terra-link.error" {
-		t.Fatalf("event %+v", got)
-	}
-}
-
-func TestStandaloneTerraClient(t *testing.T) {
-	s, err := New(Options{Manager: mustManager(t), DataDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = s.link.SetSettings(terralink.Settings{Enabled: true}); err != nil {
-		t.Fatal(err)
-	}
-	s.submitTerra = func(_ context.Context, name, photos string) (*terra.Receipt, error) {
-		r := &terra.Receipt{State: "exists", Mission: terra.Mission{Name: name, MissionID: 8123, MissionDir: photos}}
-		r.Reconstruction3D.Status = "ok"
-		return r, nil
-	}
-	h := httptest.NewServer(s.Handler())
-	defer h.Close()
-	status, receipt := postJSON(t, h.URL+"/api/terra-link/terra", map[string]string{"name": "Survey A", "photos": t.TempDir(), "client": "survey-app"})
-	if status != 200 || receipt["run"] == nil || receipt["missionId"] != float64(8123) {
-		t.Fatalf("receipt: %d %+v", status, receipt)
-	}
-	r, ok := s.link.Find(receipt["run"].(string))
-	if !ok || r.State != "succeeded" || r.Client != "survey-app" || len(r.Nodes) != 4 {
-		t.Fatalf("standalone run: %+v", r)
-	}
-}
-
-func mustManager(t *testing.T) *jobs.Manager {
-	t.Helper()
-	manager, err := jobs.New(jobs.Config{Runner: &stubRunner{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(manager.Close)
-	return manager
 }
