@@ -68,7 +68,9 @@ def verify(package, source, evidence, srs=None, origin=None, geometry='meshopt',
                 config = request('/api/config')
                 assert config['sidecar']['available'], config
                 assert Path(config['sidecar']['path']).resolve() == cli.resolve(), config
-                spec = {'input': str(source), 'output': str(app_out), 'memoryBudgetMiB': 256,
+                # 显式对齐 CLI 的线程数：App 在 CPU 较少的机器上会按主机默认值降到 1，
+                # 那是产品行为而不是 App/CLI 差异。
+                spec = {'input': str(source), 'output': str(app_out), 'memoryBudgetMiB': 256, 'threads': 2,
                         'geometry': geometry, 'textureFormat': texture_format, 'dracoSpeed': draco_speed, 'rebuildTop': rebuild_top}
                 if srs:
                     spec['srs'] = srs
