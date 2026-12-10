@@ -15,14 +15,31 @@ python3 app/tests/verify_parity.py --package app/dist/darwin-arm64/portable \
 
 生成桌面 DMG 时运行 `(cd app && go tool mygo build --platform darwin/arm64)`。只读挂载 DMG，再对其中的 `.app` 运行 `python3 app/scripts/build.py --verify-package`，核对 `CFBundleShortVersionString` 和程序 `--version`，完成后卸载磁盘映像。
 
-## 签名自动更新和托管构建
+## 签名自动更新和本机签名
 
-签名更新需要与 `app/mygo.json` 中 `updates.publicKey` 配对的 `MYGO_UPDATER_PRIVATE_KEY`。MyGo 签名的是更新归档的 SHA-256 摘要。当前仓库的托管签名密钥通过 Actions secret 提供。使用本地签名环境时只向打包进程注入密钥，日志和应用链接参数均保持无密钥。
+签名更新需要与 `app/mygo.json` 中 `updates.publicKey` 配对的 Ed25519 私钥。MyGo 签名的是更新归档的 SHA-256 摘要，客户端只接受用内置公钥验签通过的归档。私钥不进仓库、日志或命令参数。
 
-用户明确要求 GitHub 托管构建时，使用[Build and Release](../../../../.github/workflows/release.yml)。完整签名发布走版本标签构建，Windows 运行器为 `windows-2022`，macOS ARM64 为 `macos-15`，`ubuntu-24.04` 汇总 Release 资产。工作流会用构建结果覆盖同名资产。选择这条路径前核对用户期望的安装器来源。Linux 构建目前暂停。
+本机已通过 `mygo keygen` 生成密钥，保存在 macOS 的 `~/Library/Application Support/mygo/update-keys/`（`mygo-update.key` 权限 600、`mygo-update.pub`）。先确认它与目标版本 `mygo.json` 的 `publicKey` 一致；对已安装客户端发布更新时，以**已安装那版的公钥**为准，两版公钥不同就不能复用同一条更新链。
+
+`app/scripts/package_local_update.mjs` 从已验收的本地安装产物生成签名归档和平台清单，签名算法与 MyGo 相同，`url` 指向本标签的 Release 下载地址。它先核验包内资源清单、原生版本、bundle 版本或 Windows 文件列表，再从 `CHANGELOG.md` 取本版说明。
+
+```bash
+node app/scripts/package_local_update.mjs windows-amd64 "$windows_package"
+node app/scripts/package_local_update.mjs darwin-arm64 "$mac_app"
+```
+
+`windows_package` 用 MyGo 打包过程中的安装目录（含 `.mygo-files`），`mac_app` 为 `.app`。产物写入 `app/dist/v<版本>/`。生成后逐项核对：
+
+- 用已安装客户端的公钥对归档做 Ed25519 验签，核对清单里的 `size` 与实际字节数。
+- 按更新器规则演练一次升级：归档解包后按新版本顶层条目整体替换旧条目，移走旧文件列表中新版没有的项，最后替换 `.mygo-files`。Windows 需在 Wine 中从上一版安装器开始，升级后确认 `--version`、资源清单、`--doctor` 和一次真实 OSGB 转换。
+- macOS 验证更新归档内 `.app` 的哈希与签名，以及 `--version`。
+
+## 托管构建
+
+用户明确要求 GitHub 托管构建时，使用[Build and Release](../../../../.github/workflows/release.yml)。签名发布走版本标签构建，Windows 运行器为 `windows-2022`，macOS ARM64 为 `macos-15`，`ubuntu-24.04` 汇总 Release 资产。工作流会用构建结果覆盖同名资产，之前上传的同名更新归档和清单会被覆盖，签名密钥以 Actions secret 为准。选择这条路径前核对用户期望的安装器来源。Linux 构建目前暂停。
 
 发布完整自动更新时，逐项核对以下结果。
 
-- Windows x64 和 macOS ARM64 的安装器、更新归档和平台清单齐全。用配置公钥验证各清单列出的文件大小和 Ed25519 签名。
+- Windows x64 和 macOS ARM64 的安装器、更新归档和平台清单齐全。用**已安装版本**的公钥验证各清单列出的文件大小和 Ed25519 签名。
 - 核对 `SHA256SUMS`，验证 DMG 和更新归档内的 `.app`。Windows 安装器按[本地 Wine 流程](../SKILL.md)静默安装并做真实转换。
-- 确认草稿对应的提交和标签，再将此完整版本标为 Latest。`update-windows-amd64.json` 与 `update-darwin-arm64.json` 的 `releases/latest/download/` 地址均应返回 HTTP 200，清单版本与发布标签一致。
+- 确认草稿对应的提交和标签，再把此版本设为 Latest，并核对 `releases/latest/download/` 下的两个清单都返回 HTTP 200、版本与本标签一致。见[发布本机安装器](publish.md)。

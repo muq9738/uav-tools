@@ -33,12 +33,17 @@ gh release view "$tag" --repo "$repo" --json isDraft,assets \
   --jq '.assets[] | {name, size, state, digest}'
 ```
 
-已有本次草稿时复用它。重试先比较已上传文件的 `digest` 和本机摘要，相同文件无需再传。确认两项资产状态均为 `uploaded`，字节数与本机一致，`digest` 与各自的 SHA-256 相符，再公开发布。
+已有本次草稿时复用它。重试先比较已上传文件的 `digest` 和本机摘要，相同文件无需再传。确认资产状态均为 `uploaded`，字节数与本机一致，`digest` 与各自的 SHA-256 相符，再公开发布。发布本版 Signed 更新时，同时上传两个平台的归档和清单，并用 `--clobber` 刷新包含全部产物的 `SHA256SUMS`。
 
 ```bash
-gh release edit "$tag" --repo "$repo" --draft=false --latest=false
+gh release edit "$tag" --repo "$repo" --draft=false --latest
 gh release view "$tag" --repo "$repo" --json url,isDraft,isPrerelease,assets
 gh api "repos/$repo/releases/latest" --jq .tag_name
+for m in update-windows-amd64.json update-darwin-arm64.json; do
+  curl -fsSL -o /dev/null -w "%{http_code} $m\n" "https://github.com/$repo/releases/latest/download/$m"
+done
 ```
 
-只发安装器时使用公开的普通 Release，并保留上一个有完整签名更新清单的版本作为 Latest。客户端从 `releases/latest/download` 获取这些清单。给用户对应标签的 Release 链接和 EXE 直链。
+只发安装器的 Release 是否设为 Latest，取决于客户端如何取更新：客户端读的是 `releases/latest/download/update-<platform>.json`。若 Latest 停在旧版本，新版本永远不会被提示，界面上继续显示旧版已是最新。因此本项目的 Windows 安装器发布也要让 Latest 指向本标签，并且 Latest 必须同时带有每个平台客户端所需的两份签名清单与归档。
+
+先用[本机签名打包](../references/platform-updates.md)生成清单和归档，再上传、核对、切 Latest，最后用 `/releases/latest/download/` 和一次真实升级演练确认客户端能发现本版。只有本版确实不发布某平台更新时（例如只发 Windows、macOS 暂无对应归档），才保留旧 Latest，并在交付说明中明确指出该平台的检查更新不会提示本版。
