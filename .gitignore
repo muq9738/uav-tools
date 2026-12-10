@@ -9,4 +9,4 @@
 
 data
 output
-/.agents-debug/
+/.agents-debug/__pycache__/

@@ -1,21 +1,54 @@
 ---
 name: project-build
-description: Build, test, package, or release this repository's Windows x64 and macOS ARM64 applications. Use when preparing a version, running CI, signing updates, or publishing a GitHub release.
+description: Build, test, package, or release this repository's Windows x64 and macOS ARM64 applications. Use when preparing a version, cross-compiling the Windows package on macOS, running Wine verification, signing updates, or publishing a GitHub release.
 ---
 
 # Project builds and releases
 
 | Platform | Build environment | Verification |
 | --- | --- | --- |
-| Windows x64 | GitHub Actions on `windows-2022` | Native and Go tests, packaged App/CLI parity, installer and installed application |
+| Windows x64 | Cross build on an Apple Silicon Mac with llvm-mingw, then packaged by MyGo and installed under Wine | Import closure check, resource manifest, silent install, `--version`/`--doctor`, real OSGB conversion, event-stream completeness |
 | macOS ARM64 | Local Apple Silicon Mac | Native and Go tests, packaged App/CLI parity, DMG and signed update archive |
 | Linux | Paused | Skip Linux builds and release artifacts until requested |
 
-Use English for commit messages, annotated tags, workflow names, and release notes. Run the commands below from the repository root unless a command changes directories.
+Use English for commit messages, annotated tags, workflow names, and release notes. Run the commands below from the repository root unless a command changes directories. Windows packaging is local; [Windows Build and Release](../../../.github/workflows/release.yml) is optional reference coverage, not the release path.
 
-## Windows
+## Windows x64 (cross build on macOS)
 
-[Windows Build and Release](../../../.github/workflows/release.yml) runs on pushes to `main`, pull requests and version tags. A manual run on a branch builds the Windows package. A run on a `v*` tag also signs updates and stages verified assets in a draft release. Reuse an active run for the release tag. Retry a failed Windows job after checking its logs.
+Prerequisites: Xcode command line tools, CMake, Ninja, Go, Python 3, `brew install llvm makensis` (`llvm-readobj` for import checks, `makensis` for the NSIS installer), plus a `texture+alpha.osgb` fixture from a previous macOS native build.
+
+1. Prepare the cross toolchain once per work directory. It downloads llvm-mingw, the MSYS2 clang64 SDK packages, and a macOS Wine build, then writes `windows-x64.cmake` and `entry.cmake`. Repeat runs only fill gaps and re-verify pinned digests.
+
+   ```bash
+   python3 app/scripts/fetch_windows_toolchain.py --work .agents-debug/sessions/<session>/winbuild
+   ```
+
+2. Collect the runtime base from the previous published installer. Only `bin/osgb-tiles.exe` and the app entry change between versions; DLLs, OSG plugins, FFmpeg, and licenses are reused and re-hashed.
+
+   ```bash
+   brew install sevenzip
+   base=.agents-debug/sessions/<session>/windows-amd64
+   mkdir -p "$base"
+   7zz x -y -o"$base" app/dist/v<previous>/osgb-tiles-setup-<previous>-amd64.exe 'bin/*' 'licenses/*'
+   ```
+
+3. Cross-compile the converter, stage the runtime, refresh `bin/native-runtime.json`, and let MyGo create the installer. The script fails if the native version disagrees with `app/mygo.json` or the resource manifest does not verify.
+
+   ```bash
+   python3 app/scripts/build_windows_wine.py --work .agents-debug/sessions/<session>/winbuild --base "$base"
+   ```
+
+   The installer is copied to `app/dist/v<version>/osgb-tiles-setup-<version>-amd64.exe` and its SHA-256 is merged into `app/dist/v<version>/SHA256SUMS`. Add `--skip-native` to restage an existing build, or `--makensis PATH` when NSIS is not on `PATH`.
+
+4. Install and exercise the package under Wine. This covers the installer, installed resources, version, converter availability, a real conversion, and the job event stream.
+
+   ```bash
+   python3 app/tests/verify_windows_wine.py \
+     --installer app/dist/v<version>/osgb-tiles-setup-<version>-amd64.exe \
+     --wine-root .agents-debug/sessions/<session>/winbuild
+   ```
+
+5. Limits to state in the delivery note: the cross build cannot run the Windows `ctest` suite, Wine has no WebView2 so the desktop window itself is untested, and without `MYGO_UPDATER_PRIVATE_KEY` the package ships unsigned updates. Signing an update archive requires that key in the packaging environment; MyGo checks it against `updates.publicKey` in `app/mygo.json`.
 
 ## Local macOS build
 
@@ -31,11 +64,22 @@ Use English for commit messages, annotated tags, workflow names, and release not
      --input "$input" --srs ENU:31.2,121.4,10 --evidence .agents-debug/mac-parity
    ```
 
+   The Windows cross build reuses `app/build/*/_deps` for PROJ, Draco, and Basis sources, so run a macOS native build first.
+
 3. Supply `MYGO_UPDATER_PRIVATE_KEY` from the local signing-key store in the build process environment. MyGo checks it against `updates.publicKey` in `app/mygo.json`. Keep publishing credentials out of application linker flags. Build the desktop app with `(cd app && go tool mygo build --platform darwin/arm64)`.
 4. Mount the generated DMG read-only and extract the update tarball into a separate temporary directory. Run `python3 app/scripts/build.py --verify-package` on each enclosed `.app`. Check the bundle version and verify the archive against `update-darwin-arm64.json` and the configured public key. Detach the disk image after verification.
 
 ## Publish a version
 
-1. Set the version in `app/mygo.json` and the Go entry point, and add the English release notes to `app/CHANGELOG.md`. Test the release commit and push its annotated `v<version>` tag.
-2. Wait for the Windows tag job to stage its installer, update archive, manifest, and available deltas. Upload the verified local macOS DMG, update archive, manifest, and available deltas for the same version to that draft with `gh release upload`.
-3. Inspect the draft asset list. Confirm that both platforms have their installation package, update archive, and update manifest. Run `gh release edit "$tag" --draft=false --latest`, then verify the public release URL, asset list, and that the remote tag resolves to the tested commit.
+1. Set the version in `app/mygo.json` and the Go entry point, and add the English release notes to `app/CHANGELOG.md`.
+2. Run both platform tests, build the macOS DMG and the Windows installer, and record `shasum -a 256` for each artifact.
+3. Commit, push `main`, and push the annotated `v<version>` tag with `git push --atomic github main refs/tags/v<version>`.
+4. Create the release with both verified artifacts and `SHA256SUMS`, publish it, then confirm the public download URLs and that downloaded files match the recorded hashes.
+
+   ```bash
+   gh release create "v<version>" --verify-tag --draft --repo muq9738/uav-tools --title "v<version>" \
+     --notes-file <notes> app/dist/v<version>/*
+   gh release edit "v<version>" --repo muq9738/uav-tools --draft=false --latest
+   ```
+
+5. Delete or publish leftover draft releases from earlier attempts; drafts still appear at the top of the releases page for maintainers and make the newest version look out of order.
