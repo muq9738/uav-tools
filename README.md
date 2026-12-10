@@ -176,7 +176,7 @@ The test suite covers paging and references, geometry and coordinate handling, t
 ## Platform status
 
 - **macOS arm64:** built and validated with the packaged desktop app, CLI, runtime, and embedded Cesium preview.
-- **Builds and releases:** GitHub Actions builds Windows x64. Build and verify macOS ARM64 on a local Apple Silicon Mac. Linux builds are paused. See the [project build skill](.agents/skills/project-build/SKILL.md).
+- Build the Windows x64 installer locally on Apple silicon with llvm-mingw, MyGo and NSIS. Install it under Wine and verify a real OSGB conversion. A Windows installer release publishes those verified bytes and their SHA-256 checksum. macOS ARM64 packages and signed updates have their own build instructions. Linux builds are paused. [Project build skill](.agents/skills/project-build/SKILL.md)
 - Windows requires WebView2; Linux desktop use requires the applicable WebKit and desktop services. Portable HTTP mode has a smaller platform surface.
 
 ## Documentation

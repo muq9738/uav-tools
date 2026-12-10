@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """在 Wine 中静默安装 Windows 安装包并做冒烟验证。
 
-验证内容：安装文件与资源清单一致、版本与转换器可用、真实 OSGB 转换成功、事件流按序号完整送达并给出终态。
+验证内容：安装后的三个程序为 AMD64、资源清单哈希和版本正确、转换器可用、真实 OSGB 转换成功、事件流按序号完整送达并给出终态。
 Wine 不提供 WebView2，因此这里的桌面窗口不在验证范围内；命令行和浏览器模式的服务端与真机一致。
 """
 import argparse
@@ -40,6 +40,21 @@ def installed_directory(prefix, name):
     return matches[0]
 
 
+def verify_amd64(executable):
+    with executable.open('rb') as stream:
+        dos_signature = stream.read(2)
+        stream.seek(0x3c)
+        pe_offset = int.from_bytes(stream.read(4), 'little')
+        stream.seek(pe_offset)
+        header = stream.read(26)  # signature, COFF header, optional header magic
+    if dos_signature != b'MZ' or len(header) < 26 or header[:4] != b'PE\0\0':
+        raise SystemExit(f'{executable.name} 缺少有效的 PE 文件头')
+    machine = int.from_bytes(header[4:6], 'little')
+    magic = int.from_bytes(header[24:26], 'little')
+    if machine != 0x8664 or magic != 0x20b:
+        raise SystemExit(f'{executable.name} 需要 Windows x64，实际 Machine={machine:#06x}, Magic={magic:#05x}')
+
+
 def windows_path(folder, prefix):
     relative = Path(folder).relative_to(Path(prefix) / 'drive_c')
     return 'C:\\' + str(relative).replace('/', '\\')
@@ -54,11 +69,14 @@ def verify(installer, wine, prefix, fixture, keep):
     for name in ['OSGB 转 3D Tiles.exe', 'osgb-tiles-browser.exe', 'Start Browser.cmd', 'README-Windows.txt']:
         if not (program / name).is_file():
             raise SystemExit(f'缺少安装文件：{name}')
+    browser = program / 'osgb-tiles-browser.exe'
+    for executable in (program / 'OSGB 转 3D Tiles.exe', browser, program / 'bin/osgb-tiles.exe'):
+        verify_amd64(executable)
+    print('桌面程序、浏览器入口和转换器均为 PE32+ AMD64', flush=True)
     build.verify_resources(program, expected_platform='windows-amd64')
     print('资源清单哈希核验通过', flush=True)
     config = json.loads((APP / 'mygo.json').read_text(encoding='utf-8'))
     expected = config['version']
-    browser = program / 'osgb-tiles-browser.exe'
     version = subprocess.check_output([str(wine), str(browser), '--version'], env=env, timeout=120).decode().strip()
     print(version, flush=True)
     if version != f'osgb-tiles-app {expected} (windows/amd64)':
