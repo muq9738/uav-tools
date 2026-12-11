@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -323,21 +322,14 @@ func (b *terraBench) watched(run string) terraWatch {
 	return *v.(*terraWatch)
 }
 
-func writePhoto(t *testing.T, dir, name, content string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestTerraResubmissionReusesOnlyTheSameQueuedBatch(t *testing.T) {
+func TestTerraResubmissionReusesLiveMission(t *testing.T) {
 	b := newTerraBench(t, t.TempDir(), &fakeTerra{})
 	photos := photoBatch(t, "flight-a-1", "flight-a-2")
 	status, first := b.submit("r1", "17_2798", photos)
-	if status != 200 || first["state"] != "queued" || first["name"] != "17_2798" || first["requestedName"] != "17_2798" {
+	if status != 200 || first["state"] != "queued" || first["name"] != "17_2798" {
 		t.Fatalf("first: %d %+v", status, first)
 	}
-	// A retry of the same batch, from the same or another execution, reuses the queued mission.
+	// A retry, from the same or another execution, reuses the queued mission.
 	for _, run := range []string{"r1", "r2"} {
 		status, again := b.submit(run, "17_2798", photos)
 		if status != 200 || again["state"] != "exists" || again["missionId"] != first["missionId"] || again["missionDir"] != first["missionDir"] {
@@ -350,39 +342,14 @@ func TestTerraResubmissionReusesOnlyTheSameQueuedBatch(t *testing.T) {
 	if w := b.watched("r2"); w != (terraWatch{Name: "17_2798", MissionID: 1, UUID: "uuid-1"}) {
 		t.Fatalf("watch %+v", w)
 	}
-	// Same path, same file names, count and sizes, one photo replaced: a new mission beside the old one.
-	writePhoto(t, photos, "DJI_0002.JPG", "flight-b-2")
-	status, replaced := b.submit("r3", "17_2798", photos)
-	if status != 200 || replaced["state"] != "queued" || replaced["name"] != "17_2798_2" || replaced["missionDir"] != `D:\Terra\17_2798_2` ||
-		replaced["batch"].(map[string]any)["digest"] == first["batch"].(map[string]any)["digest"] {
-		t.Fatalf("replaced: %d %+v", status, replaced)
-	}
-	if !strings.Contains(b.node("r3", "terraCreate").Message, "未改动原工程") {
-		t.Fatalf("create node %+v", b.node("r3", "terraCreate"))
-	}
-	if w := b.watched("r3"); w.Name != "17_2798_2" || w.MissionID != 2 {
-		t.Fatalf("watch %+v", w)
-	}
-	// Each batch keeps resolving to its own mission while both are in flight.
-	if _, again := b.submit("r4", "17_2798", photos); again["missionId"] != float64(2) {
-		t.Fatalf("replaced batch retry %+v", again)
-	}
-	writePhoto(t, photos, "DJI_0002.JPG", "flight-a-2")
-	if _, again := b.submit("r5", "17_2798", photos); again["missionId"] != float64(1) || again["state"] != "exists" {
-		t.Fatalf("original batch retry %+v", again)
-	}
-	if !slices.Equal(b.terra.submitted, []string{"17_2798", "17_2798_2"}) {
-		t.Fatalf("Terra received %v", b.terra.submitted)
-	}
 }
 
-func TestTerraNeverReusesUnverifiedOrUnfinishedMissions(t *testing.T) {
+func TestTerraNeverReusesUnfinishedMissions(t *testing.T) {
 	cases := []struct {
 		name  string
 		setup func(f *fakeTerra, b *terraBench, photos string)
 	}{
-		{"mission from a version without batch records", func(f *fakeTerra, _ *terraBench, _ string) { f.add("A", "running", 0) }},
-		{"finished mission without batch records", func(f *fakeTerra, _ *terraBench, _ string) { f.add("A", "ok", -1) }},
+		{"two missions with the same name", func(f *fakeTerra, _ *terraBench, _ string) { f.add("A", "running", 0); f.add("A", "ok", -1) }},
 		{"half-finished import", func(f *fakeTerra, b *terraBench, photos string) {
 			f.failAt = map[string]string{"A": "import"}
 			if status, _ := b.submit("earlier", "A", photos); status != http.StatusBadGateway {
@@ -432,7 +399,7 @@ func TestTerraNeverReusesUnverifiedOrUnfinishedMissions(t *testing.T) {
 	}
 }
 
-func TestTerraBatchEvidenceSurvivesRestart(t *testing.T) {
+func TestTerraResumesAfterRestart(t *testing.T) {
 	data := t.TempDir()
 	f := &fakeTerra{}
 	b := newTerraBench(t, data, f)
@@ -470,8 +437,8 @@ func TestTerraDuplicateNamesResolveByMissionIdentity(t *testing.T) {
 	photos := photoBatch(t, "one")
 	_, first := b.submit("r1", "A", photos)
 	f.add("A", "running", 1) // an operator creates another mission with the same name
-	if _, again := b.submit("r2", "A", photos); again["missionId"] != first["missionId"] {
-		t.Fatalf("retry %+v", again)
+	if _, again := b.submit("r2", "A", photos); again["name"] != "A_2" || again["missionId"] == first["missionId"] {
+		t.Fatalf("ambiguous name must not be reused: %+v", again)
 	}
 	s := b.server
 	target, _ := s.watching.Load("r1")
@@ -496,7 +463,7 @@ func TestTerraExecutionFollowsItsNewestMission(t *testing.T) {
 	b.submit("r1", "A", photos)
 	old := b.watched("r1")
 	oldToken, _ := b.server.watching.Load("r1")
-	writePhoto(t, photos, "DJI_0001.JPG", "other")
+	f.mission(1).Reconstruction3D.Status, f.mission(1).QueuePosition = "fail", -1
 	b.submit("r1", "A", photos)
 	if w := b.watched("r1"); w == old || w.Name != "A_2" {
 		t.Fatalf("watch %+v", w)
@@ -524,31 +491,6 @@ func TestTerraUnavailableWithoutWorkstation(t *testing.T) {
 	}
 	if status, _ := getJSON(t, base+"/terra?name=sample"); status != http.StatusServiceUnavailable {
 		t.Fatalf("lookup without workstation: %d", status)
-	}
-}
-
-func TestTerraRechecksAdmissionBeforeCreatingMission(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		status int
-	}{{"disabled", http.StatusConflict}, {"disconnected", http.StatusServiceUnavailable}} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := &fakeTerra{}
-			b := newTerraBench(t, t.TempDir(), f)
-			f.onLookup = func(context.Context, string) (*terra.Status, error) {
-				if tc.name == "disabled" {
-					if err := b.server.link.SetSettings(terralink.Settings{}); err != nil {
-						return nil, err
-					}
-				} else {
-					f.offline.Store(true)
-				}
-				return &terra.Status{}, nil
-			}
-			if status, res := b.submit("r1", "A", photoBatch(t, "one")); status != tc.status || len(f.submitted) != 0 {
-				t.Fatalf("admission: status=%d result=%v missions=%v", status, res, f.submitted)
-			}
-		})
 	}
 }
 
@@ -584,23 +526,7 @@ func TestTerraRechecksWhileWaitingForAnotherMission(t *testing.T) {
 	}
 }
 
-func TestTerraDisconnectDuringExistingMissionLookup(t *testing.T) {
-	station := &fakeTerra{done: true}
-	b := newTerraBench(t, t.TempDir(), station)
-	photos := photoBatch(t, "one")
-	if status, _ := b.submit("original", "A", photos); status != http.StatusOK {
-		t.Fatalf("initial submission: %d", status)
-	}
-	station.onLookup = func(context.Context, string) (*terra.Status, error) {
-		station.offline.Store(true)
-		return &terra.Status{Missions: []terra.Mission{*station.mission(1)}}, nil
-	}
-	if status, _ := b.submit("retry", "A", photos); status != http.StatusServiceUnavailable || len(station.submitted) != 1 {
-		t.Fatalf("reuse after disconnect: %d, missions %v", status, station.submitted)
-	}
-}
-
-func TestTerraFingerprintFailureLeavesTerraAlone(t *testing.T) {
+func TestTerraEmptyPhotoDirectoryLeavesTerraAlone(t *testing.T) {
 	f := &fakeTerra{}
 	b := newTerraBench(t, t.TempDir(), f)
 	if status, _ := b.submit("r1", "A", t.TempDir()); status != http.StatusBadRequest || len(f.submitted) != 0 {

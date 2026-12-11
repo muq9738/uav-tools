@@ -512,6 +512,7 @@ button.cleanup-confirm:hover:not(:disabled) { background: #91382f; border-color:
 .link-run { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); overflow: hidden; }
 .link-run-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 13px 18px; border-bottom: 1px solid #edf0ee; }
 .link-run-title { display: flex; flex-direction: column; min-width: 0; margin-right: auto; }
+.link-run-name { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .link-run-title strong { font-size: 14px; overflow-wrap: anywhere; }
 .link-run-title .sub, .link-run-head .time { color: var(--muted); font-size: 12px; }
 .link-run-meta { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; margin-left: auto; }

@@ -42,7 +42,7 @@
 
 ## Terra Link
 
-本机程序通过 `/api/terra-link` 上报执行节点、查询状态及提交重建。景构需要能响应就绪检查的本机 Terra 接口才能开启接管。0.6.32 分发包尚未内置该连接端，在真实工作站会显示「未连接 DJI Terra」。
+本机程序通过 `/api/terra-link` 上报执行节点、查询状态及提交重建。自 0.6.34 起 Windows 版内置 DJI Terra 5.0.2 连接组件：同一 Windows 会话中运行 Terra（`DJITerra.exe` 启动的 `DJIBrowser.exe` 主进程）时显示已连接。连接检查只查找进程；查询和提交时由 Terra 自带的 Node 运行时临时连接其主进程，完成后关闭调试通道。其他平台始终显示未连接。
 
 | Method | Relative path | Result |
 | --- | --- | --- |
@@ -56,7 +56,7 @@
 
 `enabled` 保存用户的选择，`connected` 表示本次本机连接检查成功，两者均为真时 `active` 为真。断线期间接管暂停，保留开关设置，以免已选择接管的旧版 codev 误入 Python GUI。用户随时可手动关闭接管。已经受理的任务按回执中的工程身份继续跟踪。
 
-成功回执包含 `state`（`queued` 或 `exists`）、`run`、实际工程的 `name`、`missionId`、`uuid`、`missionDir`、`queuePosition` 及 `reconstruction3d`。相同照片批次重试时，服务会核对工程身份及队列状态，再决定是否沿用已有工程。
+成功回执包含 `state`（`queued` 或 `exists`）、`run`、实际工程的 `name`、`missionId`、`uuid`、`missionDir`、`queuePosition` 及 `reconstruction3d`。重试时按 `name`、`name_2`、`name_3`… 的顺序查询 Terra：同名工程仅有一个且仍在排队、重建中或已完成时直接沿用；失败、停止、导入中断或有多个同名的工程保持不动，改用下一个未占用的名称新建。
 
 Requests require a loopback connection and any configured bearer token. Browser clients must use a same-origin URL. Settings writes and webhook tests also require the X-Jinggou-Settings header with value 1.
 

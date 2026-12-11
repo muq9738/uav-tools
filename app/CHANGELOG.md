@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.6.34
+
+- Bundle the DJI Terra 5.0.2 connector in the Windows build. Jinggou reports **Connected** when DJI Terra is running in the same Windows session, and the takeover switch creates the mission, imports photos and starts reconstruction through Terra's own Node runtime without mouse, keyboard or window focus.
+- Connection checks only look for the running Terra process, so status polling never attaches to Terra or changes the current project.
+- Stop hashing every photo before a Terra submission. A retry reuses the same-name mission while Terra still has it queued, reconstructing or reconstructed, and creates the next numbered mission otherwise. Large photo batches no longer delay submission.
+- Show each Terra Link run's status badge right after the task name.
+
 ## 0.6.32
 
 **DJI Terra availability.** The packaged app displays **Disconnected** on a real workstation. Live reconstruction requires a local DJI Terra connector, which is still pending. The codev submission and reconnection tests used a simulated workstation.

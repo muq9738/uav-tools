@@ -134,7 +134,7 @@ func (s *Server) terraLinkRoutes(mux *http.ServeMux) {
 }
 
 // handleTerraSubmit 在联动开启时由景构后台完成 Terra 建工程、导入照片、开始重建，并把三个节点写入同一执行记录。
-// 同一任务名称与照片批次重复提交时沿用仍在排队、重建或已完成的工程；其他情况另建工程，不改动已有工程。
+// 同名工程仍在排队、重建或已完成时沿用；失败、停止或导入中断的工程保持不动，另建带序号的工程。
 func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link *terralink.Store) {
 	var req struct {
 		Run    string `json:"run"`
@@ -171,13 +171,11 @@ func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link 
 		reject(http.StatusBadRequest, "请提供照片目录的绝对路径")
 		return
 	}
-	if info, err := os.Stat(req.Photos); err != nil || !info.IsDir() {
+	if entries, err := os.ReadDir(req.Photos); err != nil {
 		reject(http.StatusBadRequest, "无法访问照片目录")
 		return
-	}
-	batch, err := terra.Fingerprint(r.Context(), req.Photos)
-	if err != nil {
-		reject(http.StatusBadRequest, "无法读取照片批次："+err.Error())
+	} else if len(entries) == 0 {
+		reject(http.StatusBadRequest, "照片目录为空")
 		return
 	}
 	s.terraMu.Lock() // Terra 前端同一时间只能操作一个任务，排队等待而不是拒绝。
@@ -191,7 +189,7 @@ func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link 
 		req.Run = rand.Text()
 	}
 	start := terralink.Event{Run: req.Run, Client: req.Client, TaskID: req.TaskID, Node: "terraCreate", State: "running",
-		Detail: map[string]any{"name": req.Name, "batch": batch.Digest, "files": batch.Files}}
+		Detail: map[string]any{"name": req.Name}}
 	if _, exists := link.Find(req.Run); !exists {
 		start.Name, start.Client, start.TaskID = req.Name, req.Client, req.TaskID
 		if strings.TrimSpace(start.TaskID) == "" {
@@ -208,7 +206,7 @@ func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link 
 	// A client that disconnects must not cut Terra off mid-import; the outcome is still recorded.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), terra.ImportTimeout+5*time.Minute)
 	defer cancel()
-	receipt, warning, err := s.placeTerraBatch(ctx, req.Run, req.Name, req.Photos, batch)
+	receipt, err := s.placeTerraMission(ctx, req.Name, req.Photos)
 	if err != nil {
 		node := "terraCreate"
 		var te *terra.Error
@@ -242,17 +240,14 @@ func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link 
 	created := "已创建"
 	switch {
 	case receipt.State == "exists":
-		created = "沿用同一照片批次已提交的工程 " + receipt.Name
+		created = "沿用已提交的工程 " + receipt.Name
 	case receipt.Name != req.Name:
 		created = fmt.Sprintf("已创建 %s；%s 已有不能沿用的工程，未改动原工程", receipt.Name, req.Name)
 	}
-	if warning != "" {
-		created += "。" + warning
-	}
 	mark("terraCreate", "succeeded", created, missionDetail(&receipt.Mission))
 	if receipt.State == "exists" {
-		mark("terraImport", "skipped", "沿用同一照片批次已导入的工程", nil)
-		mark("terraSubmit", "skipped", "沿用同一照片批次已提交的工程，重建状态 "+receipt.Reconstruction3D.Status, nil)
+		mark("terraImport", "skipped", "沿用已导入的工程", nil)
+		mark("terraSubmit", "skipped", "沿用已提交的工程，重建状态 "+receipt.Reconstruction3D.Status, nil)
 	} else {
 		mark("terraImport", "succeeded", "", map[string]any{"images": receipt.Images})
 		submitted := "已进入 Terra 建模队列"
@@ -275,6 +270,43 @@ func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link 
 		s.startWatching(req.Run, receipt.Name)
 	}
 	writeJSON(w, http.StatusOK, receipt)
+}
+
+// placeTerraMission checks requested, requested_2, … in order. It reuses the first mission that
+// Terra still has queued, reconstructing or reconstructed, and submits under the first unused name.
+// Failed, stopped, half-imported and ambiguous same-name missions stay untouched. Callers hold terraMu.
+func (s *Server) placeTerraMission(ctx context.Context, requested, photos string) (*terra.Receipt, error) {
+	for i := 1; ; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		name := requested
+		if i > 1 {
+			name = fmt.Sprintf("%s_%d", requested, i)
+		}
+		st, err := s.options.Terra.Lookup(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case len(st.Missions) == 0:
+			return s.options.Terra.Submit(ctx, name, photos)
+		case len(st.Missions) == 1 && reconstructionLive(st.Missions[0]):
+			return &terra.Receipt{Mission: st.Missions[0], State: "exists"}, nil
+		}
+	}
+}
+
+// reconstructionLive reports whether Terra has the mission queued, reconstructing or reconstructed.
+func reconstructionLive(m terra.Mission) bool {
+	switch m.Reconstruction3D.Status {
+	case "fail", "stopped":
+		return false
+	case "ok", "running":
+		return true
+	default:
+		return m.QueuePosition >= 0
+	}
 }
 
 // terraWatch is the Terra mission an execution follows. Executions recorded before v0.6.30

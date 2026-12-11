@@ -30,15 +30,14 @@ type Mission struct {
 	OSGBMetadata bool `json:"osgbMetadata,omitempty"`
 }
 
-// Receipt identifies the actual Terra mission and the photo batch it accepted.
+// Receipt identifies the actual Terra mission. State is "queued" for a new submission or
+// "exists" when a live mission was reused.
 type Receipt struct {
 	Mission
-	Run           string `json:"run,omitempty"`
-	State         string `json:"state"`
-	Images        int    `json:"images,omitempty"`
-	Home          *bool  `json:"home,omitempty"`
-	RequestedName string `json:"requestedName,omitempty"`
-	Batch         *Batch `json:"batch,omitempty"`
+	Run    string `json:"run,omitempty"`
+	State  string `json:"state"`
+	Images int    `json:"images,omitempty"`
+	Home   *bool  `json:"home,omitempty"`
 }
 
 type Status struct {

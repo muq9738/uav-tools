@@ -71,7 +71,7 @@ type Server struct {
 	started time.Time
 	link    *terralink.Store
 
-	terraMu         sync.Mutex // serializes mission lookup, submission and batch records
+	terraMu         sync.Mutex // serializes Terra mission lookup and submission
 	terraSettingsMu sync.Mutex // serializes partial updates from settings clients
 	watching        sync.Map
 	watchInterval   time.Duration

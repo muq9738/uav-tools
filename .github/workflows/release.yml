@@ -41,6 +41,8 @@ jobs:
         run: python -m unittest discover -s app/tests -p 'test_*.py' -v
       - name: Test workflow timing
         run: node --test app/tests/terra_link_timing.test.cjs
+      - name: Test Terra connector
+        run: node --test app/tests/terra_bridge.test.cjs
       - name: Restore SDK cache
         id: sdk
         uses: actions/cache/restore@v4

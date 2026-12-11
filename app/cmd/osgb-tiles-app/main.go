@@ -29,13 +29,14 @@ import (
 	"github.com/muq9738/uav-tools/app/internal/desktop"
 	"github.com/muq9738/uav-tools/app/internal/jobs"
 	"github.com/muq9738/uav-tools/app/internal/runner"
+	"github.com/muq9738/uav-tools/app/internal/terra"
 	"github.com/muq9738/uav-tools/app/web"
 )
 
 const defaultCompatHTTPSAddr = "0.0.0.0:42225"
 
 // version 由构建参数覆盖。
-var version = "0.6.32"
+var version = "0.6.34"
 
 func appVersion() string {
 	if v := strings.TrimSpace(mygo.App.Version()); v != "" && v != "0.0.0" {
@@ -237,6 +238,7 @@ func run() error {
 		Desktop:       picker != nil,
 		HTTPSAddr:     primaryHTTPSAddr,
 		ServiceTLS:    serviceTLS,
+		Terra:         terra.Desktop{},
 		CheckUpdates:  checkUpdates,
 		UpdaterStatus: updaterStatus,
 	}
