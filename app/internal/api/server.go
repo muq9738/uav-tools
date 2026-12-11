@@ -75,6 +75,7 @@ type Server struct {
 	terraSettingsMu sync.Mutex // serializes partial updates from settings clients
 	watching        sync.Map
 	watchInterval   time.Duration
+	receiptWindow   time.Duration // maximum Codev wait after Terra accepts a small batch
 	// eventResync 是事件流用快照校正丢弃通知的周期，测试中可缩短。
 	eventResync time.Duration
 }
@@ -90,7 +91,7 @@ func New(options Options) (*Server, error) {
 	if options.Version == "" {
 		options.Version = "0.1.0"
 	}
-	s := &Server{options: options, started: time.Now(), watchInterval: 30 * time.Second}
+	s := &Server{options: options, started: time.Now(), watchInterval: 30 * time.Second, receiptWindow: 45 * time.Second}
 	if options.DataDir != "" {
 		link, err := terralink.Open(filepath.Join(options.DataDir, "terra-link"))
 		if err != nil {
@@ -99,7 +100,7 @@ func New(options Options) (*Server, error) {
 		s.link = link
 		if options.Terra != nil {
 			for run, name := range link.Watching() {
-				s.startWatching(run, name)
+				s.startWatching(run, name, false)
 			}
 		}
 	}

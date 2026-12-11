@@ -136,6 +136,29 @@ func (s *Server) terraLinkRoutes(mux *http.ServeMux) {
 // handleTerraSubmit 在联动开启时由景构后台完成 Terra 建工程、导入照片、开始重建，并把三个节点写入同一执行记录。
 // 同名工程仍在排队、重建或已完成时沿用；失败、停止或导入中断的工程保持不动，另建带序号的工程。
 func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link *terralink.Store) {
+	receipt, observation := s.queueTerra(w, r, link)
+	if receipt == nil {
+		return // queueTerra already wrote the error response.
+	}
+	if observation != nil {
+		timer := time.NewTimer(s.receiptWindow)
+		defer timer.Stop()
+		select {
+		case failure := <-observation:
+			if failure != "" {
+				writeError(w, http.StatusBadGateway, failure)
+				return
+			}
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, receipt)
+}
+
+// queueTerra releases the desktop lock before the HTTP handler waits for an early result.
+func (s *Server) queueTerra(w http.ResponseWriter, r *http.Request, link *terralink.Store) (accepted *terra.Receipt, observation <-chan string) {
 	var req struct {
 		Run    string `json:"run"`
 		TaskID string `json:"taskId"`
@@ -196,7 +219,8 @@ func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link 
 			start.TaskID = req.Name
 		}
 	}
-	if _, err := link.Apply(start); err != nil {
+	started, err := link.Apply(start)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -260,16 +284,24 @@ func (s *Server) handleTerraSubmit(w http.ResponseWriter, r *http.Request, link 
 	switch receipt.Reconstruction3D.Status {
 	case "fail", "stopped":
 		s.watching.Delete(req.Run)
-		mark("reconstruct", "failed", "工程的重建状态为 "+receipt.Reconstruction3D.Status, identity)
+		failure := "工程的重建状态为 " + receipt.Reconstruction3D.Status
+		mark("reconstruct", "failed", failure, identity)
+		if started.Client == "codev" {
+			writeError(w, http.StatusBadGateway, failure)
+			return
+		}
 	case "ok":
 		s.watching.Delete(req.Run)
 		mark("reconstruct", "succeeded", "Terra 中该工程已重建完成", identity)
 	default:
 		// Both a new receipt and a reusable nonterminal mission have proven queue acceptance.
 		mark("reconstruct", "running", "等待 Terra 三维重建", identity)
-		s.startWatching(req.Run, receipt.Name)
+		// Older Codev workers only check directories after a successful HTTP receipt.
+		// A new head-of-queue mission may already have left the queue during submission.
+		early := started.Client == "codev" && receipt.State == "queued" && receipt.QueuePosition <= 0 && receipt.Images > 0 && receipt.Images <= 5
+		observation = s.startWatching(req.Run, receipt.Name, early)
 	}
-	writeJSON(w, http.StatusOK, receipt)
+	return receipt, observation
 }
 
 // placeTerraMission checks requested, requested_2, … in order. It reuses the first mission that
@@ -344,7 +376,7 @@ func (s *Server) watchTarget(run, name string) terraWatch {
 
 // startWatching follows one mission per execution. Repeated submissions of the same mission share
 // its watcher; when an execution moves to another mission, the previous watcher stops writing.
-func (s *Server) startWatching(run, name string) {
+func (s *Server) startWatching(run, name string, early bool) <-chan string {
 	t := new(terraWatch)
 	*t = s.watchTarget(run, name)
 	for {
@@ -353,16 +385,21 @@ func (s *Server) startWatching(run, name string) {
 			break
 		}
 		if *prev.(*terraWatch) == *t {
-			return
+			return nil
 		}
 		if s.watching.CompareAndSwap(run, prev, t) {
 			break
 		}
 	}
+	var observation chan string
+	if early {
+		observation = make(chan string, 1)
+	}
 	go func() {
 		defer s.watching.CompareAndDelete(run, t)
-		s.watchReconstruction(run, t)
+		s.watchReconstruction(run, t, observation)
 	}()
+	return observation
 }
 
 // superseded reports whether the execution now follows another mission. Callers hold terraMu,
@@ -374,15 +411,27 @@ func (s *Server) superseded(run string, t *terraWatch) bool {
 
 // watchReconstruction 跟踪 Terra 三维重建并写入 reconstruct 节点。
 // 重建失败、停止或工程消失时记录错误并通知 webhook。
-func (s *Server) watchReconstruction(run string, t *terraWatch) {
+func (s *Server) watchReconstruction(run string, t *terraWatch, observation chan<- string) {
 	last := -1
+	earlyDeadline := time.Now().Add(s.receiptWindow)
 	for deadline := time.Now().Add(72 * time.Hour); time.Now().Before(deadline); {
-		time.Sleep(s.watchInterval)
+		interval := s.watchInterval
+		if observation != nil {
+			if left := time.Until(earlyDeadline); left > 0 {
+				interval = min(interval, 5*time.Second, left)
+			} else {
+				observation = nil
+			}
+		}
+		time.Sleep(interval)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		s.terraMu.Lock()
 		done, failure := s.pollReconstruction(ctx, run, t, &last)
 		s.terraMu.Unlock()
 		cancel()
+		if observation != nil && done {
+			observation <- failure
+		}
 		if failure != "" {
 			if r, ok := s.link.Find(run); ok {
 				s.link.Alert(context.Background(), run, r.Env, r.TaskID, failure)
@@ -430,6 +479,10 @@ func (s *Server) pollReconstruction(ctx context.Context, run string, t *terraWat
 		case "fail", "stopped":
 			failure = fmt.Sprintf("Terra 三维重建%s（任务名称：%s）", map[string]string{"fail": "失败", "stopped": "已停止"}[job.Status], t.Name)
 		default:
+			if s.sfmRemovedAllImages(run, found[0]) {
+				failure = fmt.Sprintf("Terra 空三失败（2012），所有重建影像均被剔除，未生成模型（任务名称：%s）", t.Name)
+				break
+			}
 			if p := int(job.Progress); p != *last {
 				*last = p
 				mark("running", fmt.Sprintf("三维重建 %d%%", p))

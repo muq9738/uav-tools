@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.6.35
+
+- Report Terra SfM error 2012 when the mission has left the queue with an undefined 3D status and its current SDK log ends with all reconstructed images removed.
+- For new Codev submissions of up to five photos at the head of the queue, observe the first 45 seconds for a failure. HTTP 502 lets existing Windows workers report failure before they begin waiting for model files. Larger batches and missions queued behind other work receive their usual receipt immediately.
+
 ## 0.6.34
 
 - Bundle the DJI Terra 5.0.2 connector in the Windows build. Jinggou reports **Connected** when DJI Terra is running in the same Windows session, and the takeover switch creates the mission, imports photos and starts reconstruction through Terra's own Node runtime without mouse, keyboard or window focus.

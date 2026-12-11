@@ -58,6 +58,8 @@
 
 成功回执包含 `state`（`queued` 或 `exists`）、`run`、实际工程的 `name`、`missionId`、`uuid`、`missionDir`、`queuePosition` 及 `reconstruction3d`。重试时按 `name`、`name_2`、`name_3`… 的顺序查询 Terra：同名工程仅有一个且仍在排队、重建中或已完成时直接沿用；失败、停止、导入中断或有多个同名的工程保持不动，改用下一个未占用的名称新建。
 
+自 0.6.35 起，景构按本次工程的 SDK 日志识别空三终止错误 `2012`。当工程已出队、三维状态尚未定义，且日志以全部重建影像被剔除结束时，`reconstruct` 记为 `failed`。对于 `client=codev` 新提交且到达队首的 1 至 5 张照片，景构最多保留回执 45 秒，期间确认失败则返回 HTTP 502 和 `error`。窗口结束后正常返回提交回执，后台继续跟踪。
+
 Requests require a loopback connection and any configured bearer token. Browser clients must use a same-origin URL. Settings writes and webhook tests also require the X-Jinggou-Settings header with value 1.
 
 ## 任务创建

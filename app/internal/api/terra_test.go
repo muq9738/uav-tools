@@ -152,7 +152,7 @@ func TestWatchReconstruction(t *testing.T) {
 		_, _ = server.link.Apply(terralink.Event{Run: run, TaskID: "2798", Env: "https://env", Node: "claim", State: "succeeded"})
 		target := &terraWatch{Name: run}
 		server.watching.Store(run, target)
-		server.watchReconstruction(run, target)
+		server.watchReconstruction(run, target, nil)
 	}
 	runs := map[string]terralink.Run{}
 	for _, r := range server.link.Runs() {
